@@ -23,6 +23,14 @@ bun run typecheck
 bun test
 ```
 
+`bun test` runs against a fake OpenCode server and needs no API keys. To check the adapter
+against a real OpenCode install, run `bun run e2e`. It spawns `opencode serve` and makes a few
+small model calls (default model `opencode-go/deepseek-v4.1-flash`, override with
+`FANOUT_E2E_MODEL`).
+
+Edit config schema changes in `packages/shared/src/config.ts`, then regenerate the JSON Schema
+with `bun run gen:schema`.
+
 ## License
 
 MIT
