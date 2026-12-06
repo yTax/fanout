@@ -181,6 +181,17 @@ export class WorktreeManager {
     const r = await gitRaw(worktreePath, ["diff", "--cached", "--quiet", base]);
     return r.code === 1;
   }
+
+  /** Drops edits and untracked files (not ignored ones, such as node_modules) since HEAD. */
+  async discardUncommitted(worktreePath: string): Promise<void> {
+    await git(worktreePath, ["reset", "--hard", "--quiet", "HEAD"]);
+    await git(worktreePath, ["clean", "-fd", "--quiet"]);
+  }
+
+  /** Diff of a task branch against its fork point, for tasks whose worktree is gone. */
+  async branchDiff(branch: string, baseRef: string): Promise<string> {
+    return git(this.repoRoot, ["diff", "--binary", "-M", `${baseRef}...${branch}`]);
+  }
 }
 
 const nullCounts = { additions: null, deletions: null };
