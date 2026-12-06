@@ -11,6 +11,7 @@
     "format": "biome check --write .",
     "typecheck": "bun run --filter '*' typecheck && tsc --noEmit -p .",
     "test": "bun test",
+    "e2e": "bun test --timeout 300000 ./packages/core/e2e/opencode.e2e.ts",
     "gen:schema": "bun scripts/gen-config-schema.ts"
   },
   "engines": {
