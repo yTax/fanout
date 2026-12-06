@@ -25,6 +25,7 @@
       "version": "0.1.0",
       "dependencies": {
         "@fanout/shared": "workspace:*",
+        "zod": "^4.6.7",
       },
     },
     "packages/daemon": {
