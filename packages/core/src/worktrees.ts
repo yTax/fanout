@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
+import type { ChangedFile } from "@fanout/shared";
 import { branchExists, git, gitRaw } from "./git.ts";
 import { canonicalPath, samePath } from "./paths.ts";
 
@@ -34,13 +35,7 @@ export interface Worktree {
   branch: string;
 }
 
-export interface FileChange {
-  path: string;
-  status: "added" | "modified" | "deleted" | "renamed" | "copied" | "type-changed";
-  oldPath?: string;
-  additions: number | null;
-  deletions: number | null;
-}
+export type FileChange = ChangedFile;
 
 export interface WorktreeManagerOptions {
   repoRoot: string;
