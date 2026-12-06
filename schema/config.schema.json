@@ -1,0 +1,416 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "opencode": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "mode": {
+          "default": "spawn",
+          "type": "string",
+          "enum": [
+            "attach",
+            "spawn",
+            "cli"
+          ]
+        },
+        "url": {
+          "default": "http://127.0.0.1:4096",
+          "description": "Server URL used in attach mode",
+          "type": "string",
+          "format": "uri"
+        },
+        "port": {
+          "default": 0,
+          "description": "Spawn mode: 0 picks a free port",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "username": {
+          "default": "opencode",
+          "type": "string"
+        },
+        "passwordEnv": {
+          "default": "OPENCODE_SERVER_PASSWORD",
+          "type": "string"
+        },
+        "binary": {
+          "default": "opencode",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "workers": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "default": {
+          "default": "deepseek",
+          "type": "string"
+        },
+        "models": {
+          "default": {
+            "deepseek": {
+              "model": "opencode-go/deepseek-v4.1-flash"
+            },
+            "deepseek-pro": {
+              "model": "opencode-go/deepseek-v4-pro"
+            },
+            "glm": {
+              "model": "opencode-go/glm-5.4"
+            }
+          },
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "model": {
+                "type": "string",
+                "pattern": "^[^/\\s]+\\/\\S+$",
+                "description": "OpenCode model reference, e.g. opencode-go/deepseek-v4.1-flash"
+              },
+              "variant": {
+                "description": "Model variant, e.g. low or high reasoning effort",
+                "type": "string"
+              },
+              "inputPerMTok": {
+                "description": "Fallback USD price per million input tokens, used when OpenCode reports no cost",
+                "type": "number",
+                "minimum": 0
+              },
+              "outputPerMTok": {
+                "description": "Fallback USD price per million output tokens",
+                "type": "number",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "model"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "maxConcurrent": {
+          "default": 3,
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": false
+    },
+    "orchestratorPricing": {
+      "default": null,
+      "description": "Prices of the orchestrator model, used only for the savings estimate",
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "inputPerMTok": {
+              "type": "number",
+              "minimum": 0
+            },
+            "outputPerMTok": {
+              "type": "number",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "inputPerMTok",
+            "outputPerMTok"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "interaction": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "mode": {
+          "default": "review_at_end",
+          "type": "string",
+          "enum": [
+            "review_at_end",
+            "ask_when_unsure",
+            "plan_first"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "supervisor": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "model": {
+          "default": "glm",
+          "type": "string"
+        },
+        "handles": {
+          "default": [
+            "retries",
+            "questions",
+            "fanout"
+          ],
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "retries",
+              "questions",
+              "fanout"
+            ]
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "escalation": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "maxRetriesPerModel": {
+          "default": 2,
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "ladder": {
+          "default": [
+            "deepseek",
+            "glm"
+          ],
+          "minItems": 1,
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "contract": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "commands": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "test": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "lint": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "typecheck": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "maxFilesChanged": {
+          "default": 25,
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "forbiddenPaths": {
+          "default": [
+            ".env*",
+            "**/*.pem",
+            ".github/workflows/**"
+          ],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "maxCostUsd": {
+          "default": 1,
+          "type": "number",
+          "minimum": 0
+        },
+        "maxDurationMin": {
+          "default": 30,
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "budget": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "sessionMaxUsd": {
+          "default": 10,
+          "type": "number",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "worktrees": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "dir": {
+          "default": null,
+          "description": "Where task worktrees go. null keeps them outside the repo, in the user cache directory",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "branchPrefix": {
+          "default": "fanout/",
+          "type": "string"
+        },
+        "onApprove": {
+          "default": "squash",
+          "type": "string",
+          "enum": [
+            "squash",
+            "merge",
+            "keep-branch"
+          ]
+        },
+        "setup": {
+          "default": [],
+          "description": "Commands run in a fresh worktree before the worker starts, e.g. bun install",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "sandbox": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "shell": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "deny": {
+              "default": [
+                "git push*",
+                "curl *",
+                "wget *",
+                "rm -rf /*"
+              ],
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "network": {
+          "default": false,
+          "type": "boolean"
+        },
+        "secretScan": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "brain": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "dir": {
+          "default": ".brain",
+          "type": "string"
+        },
+        "compactAfterHandoffs": {
+          "default": 30,
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": false
+    },
+    "routing": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "mode": {
+          "default": "suggest",
+          "type": "string",
+          "enum": [
+            "off",
+            "suggest",
+            "auto"
+          ]
+        },
+        "minSamples": {
+          "default": 5,
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "threshold": {
+          "default": 0.7,
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "dashboard": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
+  "title": "fanout config"
+}
