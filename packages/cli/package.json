@@ -1,0 +1,15 @@
+{
+  "name": "@fanout/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "fanout": "./src/main.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p ."
+  },
+  "dependencies": {
+    "@fanout/shared": "workspace:*"
+  }
+}
