@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ContractDefaults } from "./contract.ts";
 import { InteractionMode } from "./task.ts";
 
 const Usd = z.number().nonnegative();
@@ -15,20 +16,6 @@ export const WorkerModel = z.strictObject({
   outputPerMTok: Usd.optional().describe("Fallback USD price per million output tokens"),
 });
 export type WorkerModel = z.infer<typeof WorkerModel>;
-
-export const ContractCommands = z.strictObject({
-  test: z.string().nullable().default(null),
-  lint: z.string().nullable().default(null),
-  typecheck: z.string().nullable().default(null),
-});
-
-export const ContractDefaults = z.strictObject({
-  commands: ContractCommands.prefault({}),
-  maxFilesChanged: z.int().positive().default(25),
-  forbiddenPaths: z.array(z.string()).default([".env*", "**/*.pem", ".github/workflows/**"]),
-  maxCostUsd: Usd.default(1),
-  maxDurationMin: z.number().positive().default(30),
-});
 
 const SupervisorDuty = z.enum(["retries", "questions", "fanout"]);
 
