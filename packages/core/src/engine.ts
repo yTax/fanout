@@ -1,0 +1,699 @@
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  ATTENTION_STATUSES,
+  type Config,
+  DispatchInput,
+  isTerminal,
+  ReviewInput,
+  resolveContract,
+  type Task,
+  type TaskResultView,
+  type TaskStatus,
+  type TaskView,
+  type TokenUsage,
+  type VerificationResult,
+  WaitInput,
+  ZERO_TOKENS,
+} from "@fanout/shared";
+import type { z } from "zod";
+import type { FanoutEvent } from "./events.ts";
+import { branchExists, currentBranch } from "./git.ts";
+import { commitWorktree, defaultCommitMessage, IntegrationError, integrate } from "./merge.ts";
+import { parseModelRef, type WorkerBackend, type WorkerEvent } from "./opencode/types.ts";
+import { renderRevision, renderWorkerBrief } from "./prompts/index.ts";
+import { workerPermissions } from "./sandbox.ts";
+import { runShell } from "./shell.ts";
+import type { Store } from "./store.ts";
+import { verify } from "./verifier.ts";
+import type { WorktreeManager } from "./worktrees.ts";
+
+export class EngineError extends Error {
+  override name = "EngineError";
+  constructor(
+    message: string,
+    readonly code: "invalid" | "not_found" | "conflict",
+  ) {
+    super(message);
+  }
+}
+
+export interface EngineOptions {
+  store: Store;
+  backend: WorkerBackend;
+  worktrees: WorktreeManager;
+  config: Config;
+  repoRoot: string;
+  /** The project's .fanout directory. */
+  stateDir: string;
+  commandTimeoutMs?: number;
+}
+
+/** Statuses that hold a worker slot. */
+const SLOT_STATUSES: readonly TaskStatus[] = [
+  "preparing",
+  "running",
+  "needs_input",
+  "verifying",
+  "retrying",
+  "escalating",
+  "revising",
+];
+const DEAD_DEPENDENCY: readonly TaskStatus[] = ["failed", "rejected", "cancelled"];
+const DIFF_PREVIEW_LINES = 400;
+const TEXT_EVENT_LIMIT = 4000;
+
+interface CurrentAttempt {
+  attemptId: number;
+  n: number;
+  costAtStart: number;
+  tokensAtStart: TokenUsage;
+}
+
+const noop = () => {};
+
+function subtractTokens(a: TokenUsage, b: TokenUsage): TokenUsage {
+  return {
+    input: Math.max(0, a.input - b.input),
+    output: Math.max(0, a.output - b.output),
+    reasoning: Math.max(0, a.reasoning - b.reasoning),
+    cacheRead: Math.max(0, a.cacheRead - b.cacheRead),
+    cacheWrite: Math.max(0, a.cacheWrite - b.cacheWrite),
+  };
+}
+
+function addTokens(a: TokenUsage, b: TokenUsage): TokenUsage {
+  return {
+    input: a.input + b.input,
+    output: a.output + b.output,
+    reasoning: a.reasoning + b.reasoning,
+    cacheRead: a.cacheRead + b.cacheRead,
+    cacheWrite: a.cacheWrite + b.cacheWrite,
+  };
+}
+
+function parse<T extends z.ZodType>(schema: T, raw: unknown): z.output<T> {
+  const r = schema.safeParse(raw);
+  if (!r.success) {
+    throw new EngineError(
+      r.error.issues.map((i) => `${i.path.join(".") || "input"}: ${i.message}`).join("; "),
+      "invalid",
+    );
+  }
+  return r.data;
+}
+
+export function toTaskView(task: Task, attempts: number): TaskView {
+  return {
+    id: task.id,
+    title: task.title,
+    kind: task.kind,
+    status: task.status,
+    statusReason: task.statusReason,
+    model: task.model,
+    mode: task.interactionMode,
+    baseBranch: task.baseBranch,
+    branch: task.branch,
+    worktreePath: task.worktreePath,
+    dependsOn: task.dependsOn,
+    pendingQuestion: task.pendingQuestion,
+    attempts,
+    costUsd: task.costUsd,
+    tokens: task.tokens,
+    createdAt: task.createdAt,
+    updatedAt: task.updatedAt,
+  };
+}
+
+/**
+ * Drives tasks through their lifecycle: worktree, worker session, verification, review and
+ * merge. All changes to one task run one at a time through a per-task queue.
+ */
+export class TaskEngine {
+  private readonly store: Store;
+  private readonly backend: WorkerBackend;
+  private readonly worktrees: WorktreeManager;
+  private readonly config: Config;
+  private readonly repoRoot: string;
+  private readonly stateDir: string;
+  private readonly commandTimeoutMs: number;
+
+  private readonly sessions = new Map<string, string>();
+  private readonly current = new Map<string, CurrentAttempt>();
+  private readonly locks = new Map<string, Promise<void>>();
+  private readonly starting = new Set<string>();
+  private readonly cancelling = new Set<string>();
+  private unsubscribe: (() => void) | null = null;
+  private connectionLost = false;
+  private stopped = false;
+
+  constructor(opts: EngineOptions) {
+    this.store = opts.store;
+    this.backend = opts.backend;
+    this.worktrees = opts.worktrees;
+    this.config = opts.config;
+    this.repoRoot = opts.repoRoot;
+    this.stateDir = opts.stateDir;
+    this.commandTimeoutMs = opts.commandTimeoutMs ?? 10 * 60_000;
+  }
+
+  start(): void {
+    for (const t of this.store.listTasks()) {
+      if (t.sessionId && !isTerminal(t.status)) this.sessions.set(t.sessionId, t.id);
+    }
+    this.unsubscribe = this.backend.subscribe((e) => this.onWorkerEvent(e));
+    this.schedule();
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    this.unsubscribe?.();
+    await this.idle();
+  }
+
+  /** Resolves once no task operation is in flight. */
+  async idle(): Promise<void> {
+    while (this.locks.size) await Promise.all([...this.locks.values()]);
+  }
+
+  private withTask<T>(id: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.locks.get(id) ?? Promise.resolve();
+    const run = prev.then(fn);
+    const settled = run.then(noop, noop);
+    this.locks.set(id, settled);
+    void settled.then(() => {
+      if (this.locks.get(id) === settled) this.locks.delete(id);
+    });
+    return run;
+  }
+
+  private artifacts(id: string, ...parts: string[]): string {
+    return join(this.stateDir, "artifacts", id, ...parts);
+  }
+
+  private attemptCount(id: string): number {
+    return this.store.listAttempts(id).length;
+  }
+
+  view(id: string): TaskView {
+    return toTaskView(this.requireTask(id), this.attemptCount(id));
+  }
+
+  private requireTask(id: string): Task {
+    const t = this.store.getTask(id);
+    if (!t) throw new EngineError(`no task with id ${id}`, "not_found");
+    return t;
+  }
+
+  list(opts: { active?: boolean } = {}): TaskView[] {
+    const tasks = this.store.listTasks();
+    return tasks
+      .filter((t) => !opts.active || !isTerminal(t.status))
+      .map((t) => toTaskView(t, this.attemptCount(t.id)));
+  }
+
+  async dispatch(raw: unknown): Promise<TaskView> {
+    const input = parse(DispatchInput, raw);
+    const model = input.model ?? this.config.workers.default;
+    if (!this.config.workers.models[model]) {
+      const known = Object.keys(this.config.workers.models).join(", ");
+      throw new EngineError(`unknown worker '${model}' (configured: ${known})`, "invalid");
+    }
+    for (const dep of input.dependsOn) {
+      if (!this.store.getTask(dep)) throw new EngineError(`dependsOn: no task ${dep}`, "invalid");
+    }
+    const baseBranch = input.baseBranch ?? (await currentBranch(this.repoRoot));
+    if (!baseBranch) {
+      throw new EngineError("HEAD is detached; pass baseBranch explicitly", "invalid");
+    }
+    if (!(await branchExists(this.repoRoot, baseBranch))) {
+      throw new EngineError(`base branch '${baseBranch}' does not exist`, "invalid");
+    }
+    const task = this.store.createTask({
+      title: input.title,
+      brief: input.brief,
+      kind: input.kind,
+      tags: input.tags,
+      contract: resolveContract(this.config.contract, input.contract),
+      model,
+      interactionMode: input.mode ?? this.config.interaction.mode,
+      baseBranch,
+      dependsOn: input.dependsOn,
+    });
+    this.schedule();
+    return toTaskView(task, 0);
+  }
+
+  private schedule(): void {
+    if (this.stopped) return;
+    const tasks = this.store.listTasks({ status: [...SLOT_STATUSES, "queued"] });
+    const active = new Set([
+      ...tasks.filter((t) => SLOT_STATUSES.includes(t.status)).map((t) => t.id),
+      ...this.starting,
+    ]);
+    for (const t of tasks) {
+      if (t.status !== "queued" || this.starting.has(t.id)) continue;
+      const deps = t.dependsOn.map((id) => this.store.getTask(id));
+      const dead = deps.find((d) => !d || DEAD_DEPENDENCY.includes(d.status));
+      if (dead !== undefined) {
+        const reason = dead
+          ? `dependency ${dead.id} is ${dead.status}`
+          : "a dependency was deleted";
+        void this.withTask(t.id, async () => this.fail(t.id, reason));
+        continue;
+      }
+      if (!deps.every((d) => d?.status === "merged")) continue;
+      if (active.size >= this.config.workers.maxConcurrent) break;
+      active.add(t.id);
+      this.starting.add(t.id);
+      void this.withTask(t.id, () => this.prepare(t.id)).finally(() => {
+        this.starting.delete(t.id);
+      });
+    }
+  }
+
+  private async prepare(id: string): Promise<void> {
+    const task = this.requireTask(id);
+    if (task.status !== "queued") return;
+    this.store.transition(id, "preparing");
+    try {
+      const wt = await this.worktrees.create(id, task.baseBranch);
+      this.store.updateTask(id, { worktreePath: wt.path, branch: wt.branch });
+      for (const [i, command] of this.config.worktrees.setup.entries()) {
+        const r = await runShell({
+          command,
+          cwd: wt.path,
+          timeoutMs: this.commandTimeoutMs,
+          logPath: this.artifacts(id, "setup", `${i + 1}.log`),
+        });
+        this.store.addEvent(id, "setup.command", {
+          command,
+          exitCode: r.exitCode,
+          timedOut: r.timedOut,
+          durationMs: r.durationMs,
+        });
+        if (r.exitCode !== 0 || r.timedOut) {
+          this.fail(id, `setup command failed: ${command}\n${r.tail}`);
+          return;
+        }
+      }
+      await this.launch(id, renderWorkerBrief(this.requireTask(id), wt.path));
+    } catch (err) {
+      this.fail(id, `could not start the worker: ${(err as Error).message}`);
+    }
+  }
+
+  private async launch(id: string, prompt: string): Promise<void> {
+    const task = this.requireTask(id);
+    const directory = task.worktreePath;
+    if (!directory) throw new Error(`task ${id} has no worktree`);
+    const worker = this.config.workers.models[task.model];
+    if (!worker) throw new Error(`worker '${task.model}' is no longer configured`);
+
+    let sessionId = task.sessionId;
+    if (!sessionId) {
+      const session = await this.backend.createSession({
+        directory,
+        model: parseModelRef(worker.model, worker.variant),
+        title: `fanout ${id}: ${task.title}`,
+        permissions: workerPermissions({
+          sandbox: this.config.sandbox,
+          forbiddenPaths: task.contract.forbiddenPaths,
+          interactionMode: task.interactionMode,
+        }),
+        metadata: { fanoutTask: id },
+      });
+      sessionId = session.id;
+    }
+    this.sessions.set(sessionId, id);
+    const info = await this.backend.getSession(sessionId, directory);
+    const attempt = this.store.startAttempt(id, task.model, sessionId);
+    this.current.set(id, {
+      attemptId: attempt.id,
+      n: attempt.n,
+      costAtStart: info?.costUsd ?? 0,
+      tokensAtStart: info?.tokens ?? ZERO_TOKENS,
+    });
+    this.store.transition(id, "running", { patch: { sessionId } });
+    await this.backend.prompt(sessionId, directory, prompt);
+  }
+
+  private fail(id: string, reason: string): void {
+    const task = this.store.getTask(id);
+    if (!task || isTerminal(task.status)) return;
+    const cur = this.current.get(id);
+    if (cur) {
+      const attempt = this.store.listAttempts(id).find((a) => a.id === cur.attemptId);
+      if (attempt?.outcome === "running") this.store.finishAttempt(cur.attemptId, "failed");
+      this.current.delete(id);
+    }
+    this.store.transition(id, "failed", { reason });
+    this.schedule();
+  }
+
+  private onWorkerEvent(e: WorkerEvent): void {
+    if (e.type === "connection") {
+      if (e.state === "down") this.connectionLost = true;
+      else if (this.connectionLost) {
+        this.connectionLost = false;
+        void this.reconcileRunning();
+      }
+      return;
+    }
+    const id = this.sessions.get(e.sessionId);
+    if (!id) return;
+    switch (e.type) {
+      case "usage":
+        this.recordUsage(id, e.costUsd, e.tokens);
+        break;
+      case "tool":
+        if (e.phase === "started") this.store.addEvent(id, "worker.tool", { name: e.name });
+        break;
+      case "text":
+        this.store.addEvent(id, "worker.text", { text: e.text.slice(0, TEXT_EVENT_LIMIT) });
+        break;
+      case "question":
+        void this.withTask(id, () => this.onQuestion(id, e.question));
+        break;
+      case "permission":
+        void this.withTask(id, () => this.onPermission(id, e));
+        break;
+      case "execution.ended":
+        void this.withTask(id, () => this.onExecutionEnded(id, e));
+        break;
+    }
+  }
+
+  private recordUsage(id: string, sessionCost: number, sessionTokens: TokenUsage): void {
+    const cur = this.current.get(id);
+    if (!cur) return;
+    this.store.updateAttempt(cur.attemptId, {
+      costUsd: Math.max(0, sessionCost - cur.costAtStart),
+      tokens: subtractTokens(sessionTokens, cur.tokensAtStart),
+    });
+    const attempts = this.store.listAttempts(id);
+    this.store.updateTask(id, {
+      costUsd: attempts.reduce((sum, a) => sum + a.costUsd, 0),
+      tokens: attempts.reduce((sum, a) => addTokens(sum, a.tokens), ZERO_TOKENS),
+    });
+  }
+
+  private async onQuestion(
+    id: string,
+    question: Extract<WorkerEvent, { type: "question" }>["question"],
+  ): Promise<void> {
+    const task = this.requireTask(id);
+    if (!task.worktreePath) return;
+    // Interactive modes arrive with phase 4; until then a question gets a standard reply so the
+    // worker is never left waiting.
+    const answer = Object.fromEntries(
+      question.fields.map((f) => [
+        f.key,
+        "No answer is available. Choose the most reasonable option and state the assumption in your summary.",
+      ]),
+    );
+    this.store.addEvent(id, "worker.question", { fields: question.fields, autoAnswered: true });
+    await this.backend.answerQuestion(
+      question.sessionId,
+      task.worktreePath,
+      question.formId,
+      answer,
+    );
+  }
+
+  private async onPermission(
+    id: string,
+    e: Extract<WorkerEvent, { type: "permission" }>,
+  ): Promise<void> {
+    const task = this.requireTask(id);
+    if (!task.worktreePath) return;
+    this.store.addEvent(id, "worker.permission_denied", {
+      action: e.action,
+      resources: e.resources,
+    });
+    await this.backend.rejectPermission(
+      e.sessionId,
+      task.worktreePath,
+      e.requestId,
+      `fanout workers may not ${e.action} ${e.resources.join(" ")}. Continue without it and mention it in your summary.`,
+    );
+  }
+
+  private async onExecutionEnded(
+    id: string,
+    e: Extract<WorkerEvent, { type: "execution.ended" }>,
+  ): Promise<void> {
+    const task = this.requireTask(id);
+    if (task.status !== "running") return;
+    if (e.outcome === "succeeded") return this.verifyAttempt(id);
+    if (e.outcome === "interrupted") {
+      if (this.cancelling.has(id)) return;
+      const cur = this.current.get(id);
+      if (cur) this.store.finishAttempt(cur.attemptId, "interrupted");
+      this.current.delete(id);
+      this.store.transition(id, "interrupted", {
+        reason: `worker interrupted (${e.reason ?? "unknown"})`,
+      });
+      this.schedule();
+      return;
+    }
+    this.fail(id, `worker failed: ${e.error ?? "unknown error"}`);
+  }
+
+  private async verifyAttempt(id: string): Promise<void> {
+    this.store.transition(id, "verifying");
+    const task = this.requireTask(id);
+    const cur = this.current.get(id);
+    const path = task.worktreePath!;
+    try {
+      await commitWorktree(path, `fanout checkpoint: ${id} attempt ${cur?.n ?? 0}`);
+    } catch (err) {
+      this.fail(id, `could not commit the worker's changes: ${(err as Error).message}`);
+      return;
+    }
+    let result: VerificationResult;
+    try {
+      result = await verify({
+        worktrees: this.worktrees,
+        worktreePath: path,
+        baseRef: task.baseBranch,
+        contract: task.contract,
+        logDir: this.artifacts(id, `attempt-${cur?.n ?? 0}`),
+        commandTimeoutMs: this.commandTimeoutMs,
+      });
+    } finally {
+      // Build output and caches produced by the checks must not end up in the task branch.
+      await this.worktrees.discardUncommitted(path).catch(noop);
+    }
+    const workerSummary = task.sessionId
+      ? await this.backend.lastAssistantText(task.sessionId, path).catch(() => null)
+      : null;
+
+    if (cur) {
+      this.store.finishAttempt(cur.attemptId, result.passed ? "passed" : "failed_verification", {
+        verification: result as unknown as Record<string, unknown>,
+      });
+      this.current.delete(id);
+    }
+    this.store.updateTask(id, { result: { verification: result, workerSummary } });
+    this.store.addEvent(id, "verification", { passed: result.passed, summary: result.summary });
+
+    if (result.passed) {
+      await this.writeDiff(id).catch(noop);
+      this.store.transition(id, "awaiting_review", { reason: result.summary });
+      this.schedule();
+    } else {
+      this.fail(id, `verification ${result.summary}`);
+    }
+  }
+
+  private async writeDiff(id: string): Promise<string | null> {
+    const task = this.requireTask(id);
+    let diff: string;
+    if (task.worktreePath && existsSync(task.worktreePath)) {
+      diff = await this.worktrees.diff(task.worktreePath, task.baseBranch);
+    } else if (task.branch && (await branchExists(this.repoRoot, task.branch))) {
+      diff = await this.worktrees.branchDiff(task.branch, task.baseBranch);
+    } else {
+      return null;
+    }
+    const path = this.artifacts(id, "diff.patch");
+    mkdirSync(this.artifacts(id), { recursive: true });
+    writeFileSync(path, diff);
+    return path;
+  }
+
+  review(id: string, raw: unknown): Promise<TaskView> {
+    const input = parse(ReviewInput, raw);
+    return this.withTask(id, async () => {
+      const task = this.requireTask(id);
+      if (task.status !== "awaiting_review") {
+        throw new EngineError(`task ${id} is ${task.status}, not awaiting_review`, "conflict");
+      }
+      if (input.action === "approve") {
+        const strategy = input.strategy ?? this.config.worktrees.onApprove;
+        // Once merged the base contains the changes, so the reviewable diff is saved first.
+        await this.writeDiff(id).catch(noop);
+        this.store.transition(id, "approved");
+        let merge: Awaited<ReturnType<typeof integrate>>;
+        try {
+          merge = await integrate({
+            repoRoot: this.repoRoot,
+            baseBranch: task.baseBranch,
+            taskBranch: task.branch!,
+            strategy,
+            message: input.commitMessage ?? defaultCommitMessage(task.kind, task.title),
+          });
+        } catch (err) {
+          const message = (err as Error).message;
+          this.store.transition(id, "awaiting_review", { reason: `merge failed: ${message}` });
+          throw new EngineError(message, err instanceof IntegrationError ? "conflict" : "invalid");
+        }
+        await this.worktrees.remove(id, { deleteBranch: strategy !== "keep-branch" });
+        this.store.transition(id, "merged", {
+          reason:
+            strategy === "keep-branch"
+              ? `kept on branch ${task.branch}`
+              : `${strategy} into ${task.baseBranch} as ${merge.commit?.slice(0, 12)}`,
+          patch: {
+            worktreePath: null,
+            result: { ...task.result, merge },
+          },
+        });
+        this.schedule();
+      } else if (input.action === "revise") {
+        this.store.transition(id, "revising", { reason: "changes requested" });
+        this.store.addEvent(id, "review.revise", { feedback: input.feedback });
+        try {
+          await this.launch(id, renderRevision(input.feedback));
+        } catch (err) {
+          this.fail(id, `could not resume the worker: ${(err as Error).message}`);
+        }
+      } else {
+        this.store.transition(id, "rejected", { reason: input.reason ?? "rejected in review" });
+        await this.worktrees.remove(id, { deleteBranch: true });
+        this.store.updateTask(id, { worktreePath: null });
+        this.schedule();
+      }
+      return this.view(id);
+    });
+  }
+
+  cancel(id: string, reason = "cancelled"): Promise<TaskView> {
+    return this.withTask(id, async () => {
+      const task = this.requireTask(id);
+      if (isTerminal(task.status) || task.status === "approved") {
+        throw new EngineError(`task ${id} is already ${task.status}`, "conflict");
+      }
+      if (task.sessionId && task.worktreePath && ["running", "needs_input"].includes(task.status)) {
+        this.cancelling.add(id);
+        await this.backend.interrupt(task.sessionId, task.worktreePath).catch(noop);
+      }
+      const cur = this.current.get(id);
+      if (cur) this.store.finishAttempt(cur.attemptId, "cancelled");
+      this.current.delete(id);
+      this.store.transition(id, "cancelled", { reason });
+      if (task.worktreePath) {
+        // The branch is kept so the work can still be inspected or picked up by hand.
+        await this.worktrees.remove(id, { deleteBranch: false }).catch(noop);
+        this.store.updateTask(id, { worktreePath: null });
+      }
+      this.cancelling.delete(id);
+      this.schedule();
+      return this.view(id);
+    });
+  }
+
+  /**
+   * Resolves with the given tasks that need attention (or are finished), waiting up to the
+   * timeout for one to get there. Returns an empty list on timeout.
+   */
+  async wait(raw: unknown): Promise<TaskView[]> {
+    const input = parse(WaitInput, raw);
+    for (const id of input.ids) this.requireTask(id);
+    const ready = () =>
+      input.ids
+        .map((id) => this.store.getTask(id)!)
+        .filter((t) => ATTENTION_STATUSES.includes(t.status))
+        .map((t) => toTaskView(t, this.attemptCount(t.id)));
+    const now = ready();
+    if (now.length || input.timeoutMs === 0) return now;
+
+    return new Promise((resolve) => {
+      const ids = new Set(input.ids);
+      const finish = () => {
+        clearTimeout(timer);
+        off();
+        resolve(ready());
+      };
+      const off = this.store.bus.subscribe((e: FanoutEvent) => {
+        if (e.type !== "task.status" || !e.taskId || !ids.has(e.taskId)) return;
+        if (ATTENTION_STATUSES.includes(e.payload.to as TaskStatus)) finish();
+      });
+      const timer = setTimeout(finish, input.timeoutMs);
+    });
+  }
+
+  async result(id: string): Promise<TaskResultView> {
+    const task = this.requireTask(id);
+    const attempts = this.store.listAttempts(id);
+    const stored = (task.result ?? {}) as {
+      verification?: VerificationResult;
+      workerSummary?: string | null;
+      merge?: TaskResultView["merge"];
+    };
+    let diffPath: string | null = this.artifacts(id, "diff.patch");
+    if (!isTerminal(task.status) && task.status !== "queued") {
+      diffPath = await this.writeDiff(id).catch(() => diffPath);
+    }
+    let diff: string | null = null;
+    let diffTruncated = false;
+    if (diffPath && existsSync(diffPath)) {
+      const lines = readFileSync(diffPath, "utf8").split("\n");
+      diffTruncated = lines.length > DIFF_PREVIEW_LINES;
+      diff = lines.slice(0, DIFF_PREVIEW_LINES).join("\n");
+    } else {
+      diffPath = null;
+    }
+    return {
+      task: toTaskView(task, attempts.length),
+      workerSummary: stored.workerSummary ?? null,
+      verification: stored.verification ?? null,
+      files: stored.verification?.files ?? [],
+      diffPath,
+      diff,
+      diffTruncated,
+      attempts,
+      merge: stored.merge ?? null,
+    };
+  }
+
+  /** After the event stream was down, catch up on sessions that finished in the meantime. */
+  private async reconcileRunning(): Promise<void> {
+    for (const task of this.store.listTasks({ status: ["running"] })) {
+      if (!task.sessionId || !task.worktreePath) continue;
+      const info = await this.backend
+        .getSession(task.sessionId, task.worktreePath)
+        .catch(() => null);
+      if (!info) {
+        void this.withTask(task.id, async () => {
+          if (this.requireTask(task.id).status !== "running") return;
+          const cur = this.current.get(task.id);
+          if (cur) this.store.finishAttempt(cur.attemptId, "interrupted");
+          this.current.delete(task.id);
+          this.store.transition(task.id, "interrupted", { reason: "worker session disappeared" });
+          this.schedule();
+        });
+      } else if (!info.busy && info.outcome) {
+        const outcome = info.outcome;
+        void this.withTask(task.id, () =>
+          this.onExecutionEnded(task.id, {
+            type: "execution.ended",
+            sessionId: task.sessionId!,
+            outcome,
+          }),
+        );
+      }
+    }
+  }
+}

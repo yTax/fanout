@@ -1,0 +1,100 @@
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Config, type ConfigInput, type TaskStatus } from "@fanout/shared";
+import { TaskEngine } from "../../src/engine.ts";
+import { HttpBackend } from "../../src/opencode/backend.ts";
+import { Store } from "../../src/store.ts";
+import { WorktreeManager } from "../../src/worktrees.ts";
+import { FakeOpenCode } from "../fake-opencode.ts";
+import { createTestRepo, type TestRepo } from "./repo.ts";
+
+export const BUN = JSON.stringify(process.execPath);
+
+/** A shell command that succeeds only if `file` exists in the working directory. */
+export function requireFile(file: string): string {
+  return `${BUN} -e "process.exit(require('fs').existsSync('${file}') ? 0 : 1)"`;
+}
+
+export interface Harness {
+  repo: TestRepo;
+  fake: FakeOpenCode;
+  backend: HttpBackend;
+  store: Store;
+  engine: TaskEngine;
+  config: Config;
+  stateDir: string;
+  worktreeDir: string;
+  waitForStatus(id: string, status: TaskStatus | TaskStatus[], timeoutMs?: number): Promise<void>;
+  cleanup(): Promise<void>;
+}
+
+export async function createHarness(config: ConfigInput = {}): Promise<Harness> {
+  const repo = await createTestRepo();
+  const scratch = mkdtempSync(join(tmpdir(), "fanout-h-"));
+  const stateDir = join(scratch, "state");
+  const worktreeDir = join(scratch, "worktrees");
+  mkdirSync(stateDir, { recursive: true });
+
+  const fake = new FakeOpenCode({ password: "pw" }).start();
+  const backend = new HttpBackend({
+    mode: "attach",
+    url: fake.url,
+    username: "opencode",
+    passwordEnv: "PW",
+    cwd: repo.root,
+    env: { PW: "pw" },
+    reconnect: { minMs: 20, maxMs: 50 },
+  });
+  await backend.start();
+
+  const cfg = Config.parse(config);
+  const store = Store.open(join(stateDir, "state.db"));
+  const worktrees = new WorktreeManager({
+    repoRoot: repo.root,
+    dir: worktreeDir,
+    branchPrefix: cfg.worktrees.branchPrefix,
+  });
+  const engine = new TaskEngine({
+    store,
+    backend,
+    worktrees,
+    config: cfg,
+    repoRoot: repo.root,
+    stateDir,
+    commandTimeoutMs: 60_000,
+  });
+  engine.start();
+
+  return {
+    repo,
+    fake,
+    backend,
+    store,
+    engine,
+    config: cfg,
+    stateDir,
+    worktreeDir,
+    async waitForStatus(id, status, timeoutMs = 20_000) {
+      const want = Array.isArray(status) ? status : [status];
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        const t = store.getTask(id);
+        if (t && want.includes(t.status)) return;
+        await Bun.sleep(20);
+      }
+      const t = store.getTask(id);
+      throw new Error(
+        `task ${id} did not reach ${want.join("/")}; it is ${t?.status} (${t?.statusReason})`,
+      );
+    },
+    async cleanup() {
+      await engine.stop();
+      await backend.stop();
+      await fake.stop();
+      store.close();
+      repo.cleanup();
+      rmSync(scratch, { recursive: true, force: true });
+    },
+  };
+}

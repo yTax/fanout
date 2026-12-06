@@ -1,0 +1,299 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { EngineError } from "../src/engine.ts";
+import { branchExists, git } from "../src/git.ts";
+import { scripts } from "./fake-opencode.ts";
+import { BUN, createHarness, type Harness, requireFile } from "./helpers/harness.ts";
+
+let h: Harness;
+afterEach(async () => {
+  await h?.cleanup();
+});
+
+const brief = { title: "Add done file", brief: "Create done.txt containing done." };
+
+describe("task lifecycle", () => {
+  test("dispatch, verify, approve and squash-merge", async () => {
+    h = await createHarness({ contract: { commands: { test: requireFile("done.txt") } } });
+    const view = await h.engine.dispatch(brief);
+    expect(view.status).toBe("queued");
+    await h.waitForStatus(view.id, "awaiting_review");
+
+    const task = h.store.requireTask(view.id);
+    expect(task.branch).toBe(`fanout/${view.id}`);
+    expect(existsSync(join(task.worktreePath!, "done.txt"))).toBe(true);
+    expect(task.costUsd).toBeCloseTo(0.002);
+
+    const session = h.fake.sessions.get(task.sessionId!)!;
+    expect(session.directory.toLowerCase()).toBe(task.worktreePath!.toLowerCase());
+    expect(session.prompts[0]).toContain("# Task: Add done file");
+    expect(session.permissions).toContainEqual({
+      action: "external_directory",
+      resource: "*",
+      effect: "deny",
+    });
+
+    const result = await h.engine.result(view.id);
+    expect(result.verification?.passed).toBe(true);
+    expect(result.workerSummary).toBe("DONE");
+    expect(result.files.map((f) => f.path)).toEqual(["done.txt"]);
+    expect(result.diff).toContain("+done");
+
+    const merged = await h.engine.review(view.id, { action: "approve" });
+    expect(merged.status).toBe("merged");
+    expect(await git(h.repo.root, ["show", "main:done.txt"])).toBe("done\n");
+    const subject = (await git(h.repo.root, ["log", "-1", "--format=%s", "main"])).trim();
+    expect(subject).toBe("feat: add done file");
+    expect(existsSync(task.worktreePath!)).toBe(false);
+    expect(await branchExists(h.repo.root, task.branch!)).toBe(false);
+
+    const statuses = h.store
+      .events({ taskId: view.id })
+      .filter((e) => e.type === "task.status")
+      .map((e) => e.payload.to);
+    expect(statuses).toEqual([
+      "preparing",
+      "running",
+      "verifying",
+      "awaiting_review",
+      "approved",
+      "merged",
+    ]);
+    expect((await h.engine.result(view.id)).diff).toContain("+done");
+  });
+
+  test("checks run by fanout, not by the worker, decide the outcome", async () => {
+    h = await createHarness({ contract: { commands: { test: requireFile("other.txt") } } });
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "failed");
+    const t = h.store.requireTask(view.id);
+    expect(t.statusReason).toContain("verification failed: test");
+    const attempts = h.store.listAttempts(view.id);
+    expect(attempts.map((a) => a.outcome)).toEqual(["failed_verification"]);
+    const r = await h.engine.result(view.id);
+    expect(r.verification?.checks.find((c) => c.name === "test")?.logPath).toBeTruthy();
+  });
+
+  test("files produced by the checks do not end up in the task branch", async () => {
+    const writeJunk = `${BUN} -e "require('fs').writeFileSync('coverage.out', 'x')"`;
+    h = await createHarness({ contract: { commands: { test: writeJunk } } });
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "awaiting_review");
+    const task = h.store.requireTask(view.id);
+    expect(existsSync(join(task.worktreePath!, "coverage.out"))).toBe(false);
+    await h.engine.review(view.id, { action: "approve" });
+    const files = await git(h.repo.root, ["ls-tree", "-r", "--name-only", "main"]);
+    expect(files).not.toContain("coverage.out");
+  });
+
+  test("a worker error fails the task", async () => {
+    h = await createHarness();
+    h.fake.enqueue(scripts.fail("model overloaded"));
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "failed");
+    expect(h.store.requireTask(view.id).statusReason).toBe("worker failed: model overloaded");
+  });
+
+  test("revise sends feedback to the same session and verifies again", async () => {
+    h = await createHarness();
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "awaiting_review");
+    h.fake.enqueue((ctx) => {
+      ctx.writeFile("done.txt", "done, revised\n");
+      ctx.usage(0.001, 100, 10);
+      ctx.reply("Revised");
+    });
+    await h.engine.review(view.id, { action: "revise", feedback: "Say revised." });
+    await h.waitForStatus(view.id, "awaiting_review");
+
+    const task = h.store.requireTask(view.id);
+    const session = h.fake.sessions.get(task.sessionId!)!;
+    expect(session.prompts).toHaveLength(2);
+    expect(session.prompts[1]).toContain("Say revised.");
+    expect(h.store.listAttempts(view.id).map((a) => [a.n, a.outcome])).toEqual([
+      [1, "passed"],
+      [2, "passed"],
+    ]);
+    expect(task.costUsd).toBeCloseTo(0.003);
+    expect((await h.engine.result(view.id)).workerSummary).toBe("Revised");
+  });
+
+  test("reject removes the worktree and the branch", async () => {
+    h = await createHarness();
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "awaiting_review");
+    const task = h.store.requireTask(view.id);
+    await h.engine.review(view.id, { action: "reject", reason: "wrong approach" });
+    expect(h.store.requireTask(view.id)).toMatchObject({
+      status: "rejected",
+      statusReason: "wrong approach",
+    });
+    expect(existsSync(task.worktreePath!)).toBe(false);
+    expect(await branchExists(h.repo.root, task.branch!)).toBe(false);
+  });
+
+  test("a merge conflict returns the task to review with the reason", async () => {
+    h = await createHarness();
+    h.fake.enqueue((ctx) => {
+      ctx.writeFile("README.md", "worker version\n");
+      ctx.reply("done");
+    });
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "awaiting_review");
+    h.repo.write("README.md", "someone else's version\n");
+    await h.repo.commit("concurrent edit");
+
+    const err = await h.engine.review(view.id, { action: "approve" }).catch((e) => e);
+    expect(err).toBeInstanceOf(EngineError);
+    expect(err.code).toBe("conflict");
+    expect(h.store.requireTask(view.id)).toMatchObject({ status: "awaiting_review" });
+    expect(h.store.requireTask(view.id).statusReason).toContain("README.md");
+  });
+
+  test("setup commands run in the new worktree before the worker", async () => {
+    const setup = `${BUN} -e "require('fs').writeFileSync('setup-ran', '')"`;
+    h = await createHarness({
+      worktrees: { setup: [setup] },
+      contract: { commands: { test: requireFile("setup-ran") } },
+    });
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "awaiting_review");
+  });
+
+  test("a failing setup command fails the task before any model call", async () => {
+    h = await createHarness({ worktrees: { setup: [`${BUN} -e "process.exit(4)"`] } });
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "failed");
+    expect(h.store.requireTask(view.id).statusReason).toContain("setup command failed");
+    expect(h.fake.sessions.size).toBe(0);
+  });
+});
+
+describe("scheduling", () => {
+  test("respects maxConcurrent", async () => {
+    h = await createHarness({ workers: { maxConcurrent: 2 } });
+    h.fake.defaultScript = scripts.hang();
+    const ids = [];
+    for (let i = 0; i < 3; i++)
+      ids.push((await h.engine.dispatch({ ...brief, title: `t${i}` })).id);
+    await h.waitForStatus(ids[0]!, "running");
+    await h.waitForStatus(ids[1]!, "running");
+    await Bun.sleep(200);
+    expect(h.store.requireTask(ids[2]!).status).toBe("queued");
+
+    await h.engine.cancel(ids[0]!);
+    await h.waitForStatus(ids[2]!, "running");
+  });
+
+  test("dependent tasks start after their dependency is merged, on top of it", async () => {
+    h = await createHarness({ contract: { commands: { test: requireFile("done.txt") } } });
+    const a = await h.engine.dispatch(brief);
+    h.fake.enqueue(scripts.succeed("done.txt", "done\n"), scripts.succeed("second.txt", "2\n"));
+    const b = await h.engine.dispatch({
+      title: "Second",
+      brief: "Needs done.txt from the first task.",
+      dependsOn: [a.id],
+    });
+    await h.waitForStatus(a.id, "awaiting_review");
+    await Bun.sleep(150);
+    expect(h.store.requireTask(b.id).status).toBe("queued");
+
+    await h.engine.review(a.id, { action: "approve" });
+    await h.waitForStatus(b.id, "awaiting_review");
+    const bTask = h.store.requireTask(b.id);
+    expect(readFileSync(join(bTask.worktreePath!, "done.txt"), "utf8")).toBe("done\n");
+  });
+
+  test("a dependent of a rejected task fails", async () => {
+    h = await createHarness();
+    const a = await h.engine.dispatch(brief);
+    const b = await h.engine.dispatch({ ...brief, title: "after", dependsOn: [a.id] });
+    await h.waitForStatus(a.id, "awaiting_review");
+    await h.engine.review(a.id, { action: "reject" });
+    await h.waitForStatus(b.id, "failed");
+    expect(h.store.requireTask(b.id).statusReason).toBe(`dependency ${a.id} is rejected`);
+  });
+});
+
+describe("worker interaction", () => {
+  test("cancel interrupts a running worker and keeps its branch", async () => {
+    h = await createHarness();
+    h.fake.enqueue(scripts.hang());
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "running");
+    const task = h.store.requireTask(view.id);
+    const cancelled = await h.engine.cancel(view.id, "no longer needed");
+    expect(cancelled).toMatchObject({ status: "cancelled", statusReason: "no longer needed" });
+    await Bun.sleep(100);
+    expect(h.store.requireTask(view.id).status).toBe("cancelled");
+    expect(existsSync(task.worktreePath!)).toBe(false);
+    expect(await branchExists(h.repo.root, task.branch!)).toBe(true);
+  });
+
+  test("permission requests are rejected and recorded", async () => {
+    h = await createHarness();
+    let decision = "";
+    h.fake.enqueue(async (ctx) => {
+      decision = await ctx.permission("read", ["/home/user/.env"]);
+      ctx.writeFile("done.txt", "done\n");
+      ctx.reply("done");
+    });
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "awaiting_review");
+    expect(decision).toBe("reject");
+    const ev = h.store
+      .events({ taskId: view.id })
+      .find((e) => e.type === "worker.permission_denied");
+    expect(ev?.payload).toEqual({ action: "read", resources: ["/home/user/.env"] });
+  });
+
+  test("tool calls and replies are recorded as task events", async () => {
+    h = await createHarness();
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "awaiting_review");
+    const types = h.store.events({ taskId: view.id }).map((e) => e.type);
+    expect(types).toContain("worker.tool");
+    expect(types).toContain("worker.text");
+    expect(types).toContain("verification");
+  });
+});
+
+describe("wait", () => {
+  test("returns when a task needs attention", async () => {
+    h = await createHarness();
+    const view = await h.engine.dispatch(brief);
+    const ready = await h.engine.wait({ ids: [view.id], timeoutMs: 20_000 });
+    expect(ready.map((t) => [t.id, t.status])).toEqual([[view.id, "awaiting_review"]]);
+  });
+
+  test("returns an empty list on timeout", async () => {
+    h = await createHarness();
+    h.fake.enqueue(scripts.hang());
+    const view = await h.engine.dispatch(brief);
+    expect(await h.engine.wait({ ids: [view.id], timeoutMs: 300 })).toEqual([]);
+  });
+});
+
+describe("validation", () => {
+  test("rejects unknown workers, dependencies and branches", async () => {
+    h = await createHarness();
+    await expect(h.engine.dispatch({ ...brief, model: "gpt-9" })).rejects.toThrow(/unknown worker/);
+    await expect(h.engine.dispatch({ ...brief, dependsOn: ["nope"] })).rejects.toThrow(
+      /no task nope/,
+    );
+    await expect(h.engine.dispatch({ ...brief, baseBranch: "nope" })).rejects.toThrow(
+      /does not exist/,
+    );
+    await expect(h.engine.dispatch({ title: "" })).rejects.toThrow(EngineError);
+  });
+
+  test("review only applies to tasks awaiting review", async () => {
+    h = await createHarness();
+    h.fake.enqueue(scripts.hang());
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "running");
+    const err = await h.engine.review(view.id, { action: "approve" }).catch((e) => e);
+    expect(err.code).toBe("conflict");
+  });
+});
