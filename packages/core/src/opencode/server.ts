@@ -2,7 +2,8 @@ import { randomBytes } from "node:crypto";
 import type { Subprocess } from "bun";
 
 export interface SpawnOptions {
-  binary: string;
+  /** The OpenCode executable, plus any leading arguments before `serve`. */
+  command: string[];
   port: number;
   passwordEnv: string;
   cwd: string;
@@ -47,7 +48,7 @@ export async function killTree(proc: Subprocess, graceMs = 3000): Promise<void> 
 export async function spawnServer(opts: SpawnOptions): Promise<SpawnedServer> {
   const password = randomBytes(24).toString("base64url");
   const proc = Bun.spawn(
-    [opts.binary, "serve", "--hostname", "127.0.0.1", "--port", String(opts.port)],
+    [...opts.command, "serve", "--hostname", "127.0.0.1", "--port", String(opts.port)],
     {
       cwd: opts.cwd,
       env: { ...process.env, [opts.passwordEnv]: password },
@@ -96,7 +97,7 @@ export async function spawnServer(opts: SpawnOptions): Promise<SpawnedServer> {
         ? `exited with code ${outcome.code}`
         : `did not report a listening URL within ${timeoutMs}ms`;
     throw new ServerStartError(
-      `'${opts.binary} serve' ${why}.${tail.length ? `\n${tail.join("\n")}` : ""}`,
+      `'${opts.command.join(" ")} serve' ${why}.${tail.length ? `\n${tail.join("\n")}` : ""}`,
     );
   }
 

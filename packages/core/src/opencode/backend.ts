@@ -32,8 +32,8 @@ export interface HttpBackendOptions {
   url?: string;
   username: string;
   passwordEnv: string;
-  /** spawn mode */
-  binary?: string;
+  /** spawn mode: the OpenCode executable and any leading arguments. */
+  command?: string[];
   port?: number;
   cwd: string;
   env?: Record<string, string | undefined>;
@@ -70,7 +70,7 @@ export class HttpBackend implements WorkerBackend {
     const env = this.opts.env ?? process.env;
     if (this.opts.mode === "spawn") {
       this.server = await spawnServer({
-        binary: this.opts.binary ?? "opencode",
+        command: this.opts.command ?? ["opencode"],
         port: this.opts.port ?? 0,
         passwordEnv: this.opts.passwordEnv,
         cwd: this.opts.cwd,
