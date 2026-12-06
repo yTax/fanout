@@ -88,7 +88,11 @@ async function daemonCommand(sub: string | undefined, io: Io, ctx: Context): Pro
     case "run": {
       let daemon: Awaited<ReturnType<typeof runDaemon>>;
       try {
-        daemon = await runDaemon({ cwd: ctx.cwd, env: ctx.env, log: io.out });
+        daemon = await runDaemon({
+          cwd: ctx.cwd,
+          env: ctx.env,
+          log: (line) => io.out(`[${new Date().toISOString()}] ${line}`),
+        });
       } catch (err) {
         if (err instanceof AlreadyRunningError) {
           io.err(`fanout: ${err.message}`);
