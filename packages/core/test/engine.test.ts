@@ -321,6 +321,32 @@ describe("restart", () => {
     expect(h.store.listAttempts(view.id).map((a) => [a.n, a.outcome])).toEqual([[1, "passed"]]);
   });
 
+  test("a session that ends while the new daemon is still recovering is handled once", async () => {
+    h = await createHarness();
+    h.fake.enqueue(async (ctx) => {
+      await Bun.sleep(300);
+      ctx.writeFile("done.txt", "done\n");
+      ctx.reply("DONE");
+    });
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "running");
+    await h.engine.stop();
+    // Slow recovery down so the session's end event arrives in the middle of it.
+    const getSession = h.backend.getSession.bind(h.backend);
+    h.backend.getSession = async (...args) => {
+      await Bun.sleep(600);
+      return getSession(...args);
+    };
+
+    await h.restart();
+    await h.waitForStatus(view.id, "awaiting_review");
+    expect(h.store.listAttempts(view.id).map((a) => [a.n, a.outcome])).toEqual([[1, "passed"]]);
+    const verifications = h.store
+      .events({ taskId: view.id })
+      .filter((e) => e.type === "verification");
+    expect(verifications).toHaveLength(1);
+  });
+
   test("tasks caught between steps become interrupted, and an interrupted merge goes back to review", async () => {
     h = await createHarness();
     const view = await h.engine.dispatch(brief);

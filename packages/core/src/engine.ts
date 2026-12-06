@@ -146,6 +146,8 @@ export class TaskEngine {
   private unsubscribe: (() => void) | null = null;
   private connectionLost = false;
   private stopped = false;
+  /** Worker events that arrive while start() recovers; handled once recovery is done. */
+  private held: WorkerEvent[] | null = [];
 
   constructor(opts: EngineOptions) {
     this.store = opts.store;
@@ -161,8 +163,16 @@ export class TaskEngine {
     for (const t of this.store.listTasks()) {
       if (t.sessionId && !isTerminal(t.status)) this.sessions.set(t.sessionId, t.id);
     }
-    this.unsubscribe = this.backend.subscribe((e) => this.onWorkerEvent(e));
+    // Subscribed before recovery so nothing is missed, but held back: a session that ends now
+    // must not be handled before recovery has restored its attempt.
+    this.unsubscribe = this.backend.subscribe((e) => {
+      if (this.held) this.held.push(e);
+      else this.onWorkerEvent(e);
+    });
     await this.recover();
+    const held = this.held ?? [];
+    this.held = null;
+    for (const e of held) this.onWorkerEvent(e);
     this.schedule();
   }
 
