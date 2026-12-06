@@ -1,3 +1,4 @@
+/// <reference path="../text-modules.d.ts" />
 import type { Task } from "@fanout/shared";
 import revise from "./revise.md" with { type: "text" };
 import worker from "./worker.md" with { type: "text" };
