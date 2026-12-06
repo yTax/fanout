@@ -10,6 +10,9 @@
     "typecheck": "tsc --noEmit -p ."
   },
   "dependencies": {
-    "@fanout/shared": "workspace:*"
+    "@fanout/daemon": "workspace:*",
+    "@fanout/shared": "workspace:*",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
   }
 }

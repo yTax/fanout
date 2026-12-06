@@ -1,0 +1,124 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { DaemonClient, startDaemonServer } from "@fanout/daemon";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import type { Server } from "bun";
+import { scripts } from "../../core/test/fake-opencode.ts";
+import { createHarness, type Harness } from "../../core/test/helpers/harness.ts";
+import { createMcpServer } from "../src/server.ts";
+
+let h: Harness;
+let daemon: Server<undefined>;
+let mcp: Client;
+let connects = 0;
+
+beforeEach(async () => {
+  h = await createHarness();
+  daemon = startDaemonServer({
+    engine: h.engine,
+    store: h.store,
+    token: "tok",
+    health: () => ({ ok: true }),
+    onShutdown: () => {},
+  });
+  connects = 0;
+  const server = createMcpServer({
+    version: "test",
+    connect: async () => {
+      connects++;
+      return new DaemonClient(`http://127.0.0.1:${daemon.port}`, "tok");
+    },
+  });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  mcp = new Client({ name: "test", version: "0" });
+  await mcp.connect(b);
+});
+afterEach(async () => {
+  await mcp.close();
+  await daemon.stop(true);
+  await h.cleanup();
+});
+
+async function call(name: string, args: Record<string, unknown>) {
+  const r = await mcp.callTool({ name, arguments: args });
+  const content = r.content as { type: string; text: string }[];
+  return { isError: Boolean(r.isError), text: content.map((c) => c.text).join("\n") };
+}
+
+test("lists the phase 3 tools with input schemas", async () => {
+  const { tools } = await mcp.listTools();
+  expect(tools.map((t) => t.name).sort()).toEqual([
+    "cancel_task",
+    "dispatch_task",
+    "dispatch_tasks",
+    "review_task",
+    "task_result",
+    "task_status",
+    "wait_tasks",
+  ]);
+  const dispatch = tools.find((t) => t.name === "dispatch_task")!;
+  expect(dispatch.inputSchema.required).toEqual(["title", "brief"]);
+  expect(mcp.getInstructions()).toContain("wait_tasks");
+});
+
+test("dispatch, wait, read the result and approve", async () => {
+  const d = await call("dispatch_task", { title: "Add done file", brief: "Create done.txt." });
+  expect(d.isError).toBe(false);
+  const { id } = JSON.parse(d.text);
+
+  const w = await call("wait_tasks", { ids: [id], timeoutSeconds: 20 });
+  expect(JSON.parse(w.text)[0]).toMatchObject({ id, status: "awaiting_review" });
+
+  const r = await call("task_result", { id });
+  expect(r.text).toContain("Verification: passed");
+  expect(r.text).toContain("added done.txt (+1 -0)");
+  expect(r.text).toContain("Worker summary:\nDONE");
+  expect(r.text).toContain("+done");
+
+  const a = await call("review_task", { id, action: "approve" });
+  expect(JSON.parse(a.text)).toMatchObject({ status: "merged" });
+  expect(connects).toBe(1);
+});
+
+test("errors come back as tool errors the model can read", async () => {
+  const missing = await call("task_status", { id: "nope" });
+  expect(missing).toEqual({ isError: true, text: "fanout: no task with id nope" });
+
+  const badWorker = await call("dispatch_task", { title: "x", brief: "y", model: "gpt-9" });
+  expect(badWorker.isError).toBe(true);
+  expect(badWorker.text).toContain("unknown worker 'gpt-9'");
+
+  h.fake.enqueue(scripts.hang());
+  const { id } = JSON.parse((await call("dispatch_task", { title: "x", brief: "y" })).text);
+  const revise = await call("review_task", { id, action: "revise" });
+  expect(revise).toEqual({ isError: true, text: "revise needs feedback" });
+  expect(JSON.parse((await call("cancel_task", { id })).text).status).toBe("cancelled");
+});
+
+test("wait reports a timeout in words", async () => {
+  h.fake.enqueue(scripts.hang());
+  const { id } = JSON.parse((await call("dispatch_task", { title: "x", brief: "y" })).text);
+  const w = await call("wait_tasks", { ids: [id], timeoutSeconds: 0 });
+  expect(w.text).toContain("No task needed attention within 0s");
+  await call("cancel_task", { id });
+});
+
+test("reconnects after the daemon goes away", async () => {
+  await call("task_status", {});
+  const port = daemon.port;
+  await daemon.stop(true);
+  const down = await call("task_status", {});
+  expect(down.isError).toBe(true);
+  daemon = startDaemonServer({
+    engine: h.engine,
+    store: h.store,
+    token: "tok",
+    port,
+    health: () => ({ ok: true }),
+    onShutdown: () => {},
+  });
+  const up = await call("task_status", {});
+  expect(up.isError).toBe(false);
+  expect(connects).toBe(2);
+});
