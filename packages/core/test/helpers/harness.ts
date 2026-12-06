@@ -1,3 +1,4 @@
+import { setDefaultTimeout } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +9,10 @@ import { Store } from "../../src/store.ts";
 import { WorktreeManager } from "../../src/worktrees.ts";
 import { FakeOpenCode } from "../fake-opencode.ts";
 import { createTestRepo, type TestRepo } from "./repo.ts";
+
+// A task lifecycle runs dozens of git processes, and process start-up on Windows CI runners is
+// slow; Bun's 5s default is too tight for tests built on this harness.
+setDefaultTimeout(30_000);
 
 export const BUN = JSON.stringify(process.execPath);
 
