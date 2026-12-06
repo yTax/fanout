@@ -34,7 +34,8 @@ describe("canonicalPath", () => {
 });
 
 describe.if(process.platform === "win32")("Windows 8.3 short paths", () => {
-  const short = shortPath(base);
+  // describe bodies run during collection even when skipped, so guard the lookup itself.
+  const short = process.platform === "win32" ? shortPath(base) : null;
 
   test.if(short !== null)("expand to the long form git reports", () => {
     expect(samePath(short!, base)).toBe(true);
