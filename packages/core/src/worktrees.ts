@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, normalize, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { branchExists, git, gitRaw } from "./git.ts";
+import { canonicalPath, samePath } from "./paths.ts";
 
 export function userCacheDir(
   env: Record<string, string | undefined> = process.env,
@@ -23,7 +24,7 @@ export function resolveWorktreeDir(
   cacheDir: string = userCacheDir(),
 ): string {
   if (configured) return isAbsolute(configured) ? configured : resolve(repoRoot, configured);
-  const real = realpathSync.native(repoRoot);
+  const real = canonicalPath(repoRoot);
   const hash = createHash("sha256").update(real.toLowerCase()).digest("hex").slice(0, 8);
   return join(cacheDir, "fanout", "worktrees", `${basename(real)}-${hash}`);
 }
@@ -56,21 +57,14 @@ const STATUS: Record<string, FileChange["status"]> = {
   T: "type-changed",
 };
 
-function samePath(a: string, b: string): boolean {
-  const norm = (p: string) => normalize(p).replace(/[\\/]+$/, "");
-  return process.platform === "win32"
-    ? norm(a).toLowerCase() === norm(b).toLowerCase()
-    : norm(a) === norm(b);
-}
-
 export class WorktreeManager {
   readonly repoRoot: string;
   readonly dir: string;
   readonly branchPrefix: string;
 
   constructor(opts: WorktreeManagerOptions) {
-    this.repoRoot = opts.repoRoot;
-    this.dir = opts.dir;
+    this.repoRoot = canonicalPath(opts.repoRoot);
+    this.dir = canonicalPath(opts.dir);
     this.branchPrefix = opts.branchPrefix;
   }
 
