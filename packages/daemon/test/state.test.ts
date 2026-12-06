@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { git } from "@fanout/core";
 import {
   AlreadyRunningError,
   acquireLock,
@@ -18,8 +19,13 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-test("the state dir ignores itself", () => {
-  expect(readFileSync(join(root, ".fanout", ".gitignore"), "utf8")).toBe("*\n");
+test("the state dir ignores everything but the project config", async () => {
+  expect(readFileSync(join(root, ".fanout", ".gitignore"), "utf8")).toBe("*\n!config.json\n");
+  await git(root, ["init", "-q"]);
+  writeFileSync(join(root, ".fanout", "config.json"), "{}");
+  writeFileSync(join(root, ".fanout", "state.db"), "");
+  const status = await git(root, ["status", "--porcelain", "--untracked-files=all"]);
+  expect(status.trim()).toBe("?? .fanout/config.json");
 });
 
 test("daemon info round-trips and is only removed by its owner", () => {

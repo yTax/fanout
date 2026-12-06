@@ -24,13 +24,15 @@ export function stateDirFor(projectRoot: string): string {
   return join(projectRoot, ".fanout");
 }
 
-/** Creates .fanout/ with a .gitignore that ignores the whole folder, so it never needs to be
- * added to the project's own .gitignore. */
+/**
+ * Creates .fanout/ with a .gitignore of its own, so the project's .gitignore needs no entry.
+ * Only config.json is left visible to git, as a project config is meant to be committed.
+ */
 export function ensureStateDir(projectRoot: string): string {
   const dir = stateDirFor(projectRoot);
   mkdirSync(dir, { recursive: true });
   const ignore = join(dir, ".gitignore");
-  if (!existsSync(ignore)) writeFileSync(ignore, "*\n");
+  if (!existsSync(ignore)) writeFileSync(ignore, "*\n!config.json\n");
   return dir;
 }
 
