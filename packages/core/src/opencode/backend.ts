@@ -166,8 +166,14 @@ export class HttpBackend implements WorkerBackend {
   version(): Promise<string> {
     return this.api.version();
   }
-  listModels(): Promise<ModelInfo[]> {
-    return this.api.listModels();
+  /** A freshly started server loads its model catalog asynchronously and reports [] until then. */
+  async listModels(waitMs = 10_000): Promise<ModelInfo[]> {
+    const deadline = Date.now() + waitMs;
+    for (;;) {
+      const models = await this.api.listModels();
+      if (models.length || Date.now() >= deadline) return models;
+      await Bun.sleep(250);
+    }
   }
   createSession(opts: CreateSessionOptions): Promise<SessionInfo> {
     return this.api.createSession(opts);
