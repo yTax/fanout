@@ -78,7 +78,7 @@ export async function runDaemon(opts: RunDaemonOptions): Promise<RunningDaemon> 
       repoRoot: projectRoot,
       stateDir,
     });
-    engine.start();
+    await engine.start();
     cleanups.push(() => engine.stop());
 
     let resolveClosed: () => void = () => {};

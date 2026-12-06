@@ -31,6 +31,8 @@ export interface Harness {
   stateDir: string;
   worktreeDir: string;
   waitForStatus(id: string, status: TaskStatus | TaskStatus[], timeoutMs?: number): Promise<void>;
+  /** Stops the engine and starts a new one on the same store, as a daemon restart would. */
+  restart(): Promise<void>;
   cleanup(): Promise<void>;
 }
 
@@ -60,18 +62,20 @@ export async function createHarness(config: ConfigInput = {}): Promise<Harness> 
     dir: worktreeDir,
     branchPrefix: cfg.worktrees.branchPrefix,
   });
-  const engine = new TaskEngine({
-    store,
-    backend,
-    worktrees,
-    config: cfg,
-    repoRoot: repo.root,
-    stateDir,
-    commandTimeoutMs: 60_000,
-  });
-  engine.start();
+  const newEngine = () =>
+    new TaskEngine({
+      store,
+      backend,
+      worktrees,
+      config: cfg,
+      repoRoot: repo.root,
+      stateDir,
+      commandTimeoutMs: 60_000,
+    });
+  const engine = newEngine();
+  await engine.start();
 
-  return {
+  const h: Harness = {
     repo,
     fake,
     backend,
@@ -93,8 +97,13 @@ export async function createHarness(config: ConfigInput = {}): Promise<Harness> 
         `task ${id} did not reach ${want.join("/")}; it is ${t?.status} (${t?.statusReason})`,
       );
     },
+    async restart() {
+      await h.engine.stop();
+      h.engine = newEngine();
+      await h.engine.start();
+    },
     async cleanup() {
-      await engine.stop();
+      await h.engine.stop();
       await backend.stop();
       await fake.stop();
       store.close();
@@ -102,4 +111,5 @@ export async function createHarness(config: ConfigInput = {}): Promise<Harness> 
       rmSync(scratch, { recursive: true, force: true });
     },
   };
+  return h;
 }

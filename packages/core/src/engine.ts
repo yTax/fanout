@@ -157,12 +157,45 @@ export class TaskEngine {
     this.commandTimeoutMs = opts.commandTimeoutMs ?? 10 * 60_000;
   }
 
-  start(): void {
+  async start(): Promise<void> {
     for (const t of this.store.listTasks()) {
       if (t.sessionId && !isTerminal(t.status)) this.sessions.set(t.sessionId, t.id);
     }
     this.unsubscribe = this.backend.subscribe((e) => this.onWorkerEvent(e));
+    await this.recover();
     this.schedule();
+  }
+
+  /**
+   * Picks up after a previous daemon stopped. Work that was between steps cannot be continued
+   * where it stood, so it becomes interrupted; running workers are followed again.
+   */
+  private async recover(): Promise<void> {
+    const stranded = ["preparing", "verifying", "retrying", "escalating", "revising"] as const;
+    for (const task of this.store.listTasks({ status: [...stranded, "approved", "running"] })) {
+      const open = this.store.listAttempts(task.id).find((a) => a.outcome === "running");
+      if (task.status === "approved") {
+        this.store.transition(task.id, "awaiting_review", {
+          reason: "the daemon stopped during the merge; check the base branch and approve again",
+        });
+      } else if (task.status !== "running") {
+        if (open) this.store.finishAttempt(open.id, "interrupted");
+        this.store.transition(task.id, "interrupted", {
+          reason: `the daemon stopped while the task was ${task.status}`,
+        });
+      } else if (open && task.sessionId && task.worktreePath) {
+        const info = await this.backend
+          .getSession(task.sessionId, task.worktreePath)
+          .catch(() => null);
+        this.current.set(task.id, {
+          attemptId: open.id,
+          n: open.n,
+          costAtStart: Math.max(0, (info?.costUsd ?? 0) - open.costUsd),
+          tokensAtStart: subtractTokens(info?.tokens ?? ZERO_TOKENS, open.tokens),
+        });
+      }
+    }
+    await this.reconcileRunning({ afterRestart: true });
   }
 
   async stop(): Promise<void> {
@@ -669,19 +702,25 @@ export class TaskEngine {
   }
 
   /** After the event stream was down, catch up on sessions that finished in the meantime. */
-  private async reconcileRunning(): Promise<void> {
+  private async reconcileRunning(opts: { afterRestart?: boolean } = {}): Promise<void> {
     for (const task of this.store.listTasks({ status: ["running"] })) {
       if (!task.sessionId || !task.worktreePath) continue;
       const info = await this.backend
         .getSession(task.sessionId, task.worktreePath)
         .catch(() => null);
-      if (!info) {
+      // After a restart, an idle session with no recorded outcome was cut off with its server.
+      const lost = !info || (opts.afterRestart && !info.busy && !info.outcome);
+      if (lost) {
         void this.withTask(task.id, async () => {
           if (this.requireTask(task.id).status !== "running") return;
           const cur = this.current.get(task.id);
           if (cur) this.store.finishAttempt(cur.attemptId, "interrupted");
           this.current.delete(task.id);
-          this.store.transition(task.id, "interrupted", { reason: "worker session disappeared" });
+          this.store.transition(task.id, "interrupted", {
+            reason: info
+              ? "the worker stopped with the previous daemon"
+              : "worker session disappeared",
+          });
           this.schedule();
         });
       } else if (!info.busy && info.outcome) {

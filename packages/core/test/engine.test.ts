@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { resolveContract } from "@fanout/shared";
 import { EngineError } from "../src/engine.ts";
 import { branchExists, git } from "../src/git.ts";
+import { parseModelRef } from "../src/opencode/types.ts";
 import { scripts } from "./fake-opencode.ts";
 import { BUN, createHarness, type Harness, requireFile } from "./helpers/harness.ts";
 
@@ -295,5 +297,91 @@ describe("validation", () => {
     await h.waitForStatus(view.id, "running");
     const err = await h.engine.review(view.id, { action: "approve" }).catch((e) => e);
     expect(err.code).toBe("conflict");
+  });
+});
+
+describe("restart", () => {
+  test("a worker that finished while the daemon was down is verified on start", async () => {
+    h = await createHarness();
+    h.fake.enqueue(async (ctx) => {
+      await Bun.sleep(300);
+      ctx.writeFile("done.txt", "done\n");
+      ctx.usage(0.002, 1000, 100);
+      ctx.reply("DONE");
+    });
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "running");
+    await h.engine.stop();
+    const sessionId = h.store.requireTask(view.id).sessionId!;
+    while (h.fake.sessions.get(sessionId)?.outcome !== "succeeded") await Bun.sleep(20);
+    expect(h.store.requireTask(view.id).status).toBe("running");
+
+    await h.restart();
+    await h.waitForStatus(view.id, "awaiting_review");
+    expect(h.store.listAttempts(view.id).map((a) => [a.n, a.outcome])).toEqual([[1, "passed"]]);
+  });
+
+  test("tasks caught between steps become interrupted, and an interrupted merge goes back to review", async () => {
+    h = await createHarness();
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "awaiting_review");
+    await h.engine.stop();
+    h.store.transition(view.id, "approved");
+    const stranded = h.store.createTask({
+      title: "stranded",
+      brief: "x",
+      kind: "feature",
+      tags: [],
+      contract: resolveContract(h.config.contract, undefined),
+      model: "deepseek",
+      interactionMode: "review_at_end",
+      baseBranch: "main",
+      dependsOn: [],
+    });
+    h.store.transition(stranded.id, "preparing");
+
+    await h.restart();
+    expect(h.store.requireTask(stranded.id)).toMatchObject({
+      status: "interrupted",
+      statusReason: "the daemon stopped while the task was preparing",
+    });
+    expect(h.store.requireTask(view.id).status).toBe("awaiting_review");
+    expect((await h.engine.review(view.id, { action: "approve" })).status).toBe("merged");
+  });
+
+  test("a session that stopped with its server is marked interrupted", async () => {
+    h = await createHarness();
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "awaiting_review");
+    await h.engine.stop();
+    // A session that never got to finish: idle, with no outcome.
+    const session = await h.backend.createSession({
+      directory: h.repo.root,
+      model: parseModelRef("opencode-go/deepseek-v4.1-flash"),
+      title: "cut off",
+    });
+    const task = h.store.createTask({
+      title: "cut off",
+      brief: "x",
+      kind: "feature",
+      tags: [],
+      contract: resolveContract(h.config.contract, undefined),
+      model: "deepseek",
+      interactionMode: "review_at_end",
+      baseBranch: "main",
+      dependsOn: [],
+    });
+    h.store.transition(task.id, "preparing");
+    h.store.startAttempt(task.id, "deepseek", session.id);
+    h.store.transition(task.id, "running", {
+      patch: { sessionId: session.id, worktreePath: h.repo.root },
+    });
+
+    await h.restart();
+    await h.waitForStatus(task.id, "interrupted");
+    expect(h.store.requireTask(task.id).statusReason).toBe(
+      "the worker stopped with the previous daemon",
+    );
+    expect(h.store.listAttempts(task.id).map((a) => a.outcome)).toEqual(["interrupted"]);
   });
 });
