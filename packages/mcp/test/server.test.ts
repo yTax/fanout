@@ -49,6 +49,7 @@ async function call(name: string, args: Record<string, unknown>) {
 test("lists the tools with input schemas", async () => {
   const { tools } = await mcp.listTools();
   expect(tools.map((t) => t.name).sort()).toEqual([
+    "answer_task",
     "cancel_task",
     "dispatch_task",
     "dispatch_tasks",
@@ -182,4 +183,33 @@ test("usage_report sums what the workers cost", async () => {
   expect(r.text).toContain("over 1 task, 1 attempt.");
   expect(r.text).toContain("Session budget: $10.00");
   expect(r.text).toContain(`- ${id} Add done file (awaiting_review, deepseek, 1 attempt): $0.0020`);
+});
+
+test("answer_task replies to a worker's question", async () => {
+  h.fake.enqueue(
+    (ctx) => ctx.reply("<<QUESTION>>\nquestion: Which name?\noptions: a | b\n<<END>>"),
+    scripts.succeed(),
+  );
+  const d = await call("dispatch_task", {
+    title: "Add done file",
+    brief: "Create done.txt.",
+    mode: "ask_when_unsure",
+  });
+  const id = JSON.parse(d.text).id as string;
+  await h.waitForStatus(id, "needs_input");
+  const status = JSON.parse((await call("task_status", { id })).text);
+  expect(status).toMatchObject({
+    status: "needs_input",
+    question: "Which name?",
+    options: ["a", "b"],
+    next: "answer_task with an answer",
+  });
+  expect(status.formId).toBeUndefined();
+
+  const r = await call("answer_task", { id, answer: "a" });
+  expect(r.isError).toBe(false);
+  await h.waitForStatus(id, "awaiting_review");
+  const again = await call("answer_task", { id, answer: "a" });
+  expect(again.isError).toBe(true);
+  expect(again.text).toContain("not waiting for an answer");
 });

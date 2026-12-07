@@ -1,7 +1,12 @@
 import { formatUsageReport, formatUsd } from "@fanout/core";
 import type { DaemonClient } from "@fanout/daemon";
 import { DaemonRequestError } from "@fanout/daemon";
-import { DispatchInput, type TaskResultView, type TaskView } from "@fanout/shared";
+import {
+  DispatchInput,
+  type PendingQuestion,
+  type TaskResultView,
+  type TaskView,
+} from "@fanout/shared";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
@@ -22,6 +27,8 @@ Typical flow:
 2. wait_tasks until a task needs attention.
 3. task_result to read the worker's summary, the verification checks and the diff.
 4. review_task: approve (merges into the base branch), revise (sends feedback to the same worker) or reject.
+
+A task in needs_input waits for you: its worker asked a question (interaction mode ask_when_unsure), or proposed a plan (plan_first). Reply with answer_task.
 
 fanout runs the project's typecheck, lint and test commands itself; a task only reaches awaiting_review when they pass.
 
@@ -46,6 +53,18 @@ function text(value: unknown): CallToolResult {
   };
 }
 
+function pendingView(q: PendingQuestion) {
+  if (q.source === "plan") {
+    return { plan: q.context ?? "", next: "answer_task: approve, or approve false with feedback" };
+  }
+  return {
+    question: q.question,
+    ...(q.options ? { options: q.options } : {}),
+    ...(q.context ? { context: q.context } : {}),
+    next: "answer_task with an answer",
+  };
+}
+
 function compact(t: TaskView) {
   return {
     id: t.id,
@@ -55,7 +74,7 @@ function compact(t: TaskView) {
     model: t.model,
     branch: t.branch,
     ...(t.dependsOn.length ? { dependsOn: t.dependsOn } : {}),
-    ...(t.pendingQuestion ? { question: t.pendingQuestion } : {}),
+    ...(t.pendingQuestion ? pendingView(t.pendingQuestion) : {}),
     attempts: t.attempts,
     cost: costLabel(t),
   };
@@ -302,6 +321,33 @@ export function createMcpServer(opts: McpOptions): McpServer {
               : { action, reason };
         return text(compact(await c.review(id, input)));
       }),
+  );
+
+  server.registerTool(
+    "answer_task",
+    {
+      title: "Answer a task",
+      description:
+        "Reply to a task in needs_input. For a question from the worker, answer it; the same worker session continues with the answer. For a plan_first plan, approve it to start building (answer may hold changes to the plan), or set approve to false and give feedback in answer to get a revised plan.",
+      inputSchema: z.object({
+        id: z.string(),
+        answer: z
+          .string()
+          .optional()
+          .describe(
+            "Required for a question, and for a plan sent back. Optional changes when approving a plan",
+          ),
+        approve: z
+          .boolean()
+          .default(true)
+          .describe("Plans only: false sends the plan back with answer as feedback"),
+        project: ProjectArg,
+      }),
+    },
+    ({ id, answer, approve, project }) =>
+      tool(projectFor(id, project), async (c) =>
+        text(compact(await c.answer(id, { approve, ...(answer === undefined ? {} : { answer }) }))),
+      ),
   );
 
   server.registerTool(

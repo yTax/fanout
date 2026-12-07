@@ -147,7 +147,7 @@ export function startDaemonServer(opts: DaemonServerOptions): Server<undefined> 
       return json({ tasks: await engine.wait(await body(req)) });
     }
 
-    const m = path.match(/^\/tasks\/([^/]+)(?:\/(result|review|cancel))?$/);
+    const m = path.match(/^\/tasks\/([^/]+)(?:\/(result|review|answer|cancel))?$/);
     if (m) {
       const id = decodeURIComponent(m[1]!);
       const action = m[2];
@@ -155,6 +155,9 @@ export function startDaemonServer(opts: DaemonServerOptions): Server<undefined> 
       if (action === "result" && method === "GET") return json(await engine.result(id));
       if (action === "review" && method === "POST") {
         return json({ task: await engine.review(id, await body(req)) });
+      }
+      if (action === "answer" && method === "POST") {
+        return json({ task: await engine.answer(id, await body(req)) });
       }
       if (action === "cancel" && method === "POST") {
         const b = (await body(req)) as { reason?: string };

@@ -1,4 +1,5 @@
 import type {
+  AnswerInput,
   DispatchInput,
   ReviewInput,
   TaskResultView,
@@ -97,6 +98,12 @@ export class DaemonClient {
 
   result(id: string): Promise<TaskResultView> {
     return this.call<TaskResultView>("GET", `/tasks/${encodeURIComponent(id)}/result`);
+  }
+
+  async answer(id: string, input: AnswerInput): Promise<TaskView> {
+    return (
+      await this.call<{ task: TaskView }>("POST", `/tasks/${encodeURIComponent(id)}/answer`, input)
+    ).task;
   }
 
   async review(id: string, input: ReviewInput): Promise<TaskView> {
