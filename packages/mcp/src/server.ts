@@ -6,8 +6,11 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 
 export interface McpOptions {
-  /** Returns a client for a running daemon, starting one if needed. */
-  connect: () => Promise<DaemonClient>;
+  /**
+   * Returns a client for the daemon of the git repo containing `project` (or the server's own
+   * directory when it is undefined), starting the daemon if needed.
+   */
+  connect: (project: string | undefined) => Promise<DaemonClient>;
   version: string;
 }
 
@@ -19,7 +22,16 @@ Typical flow:
 3. task_result to read the worker's summary, the verification checks and the diff.
 4. review_task: approve (merges into the base branch), revise (sends feedback to the same worker) or reject.
 
-fanout runs the project's typecheck, lint and test commands itself; a task only reaches awaiting_review when they pass.`;
+fanout runs the project's typecheck, lint and test commands itself; a task only reaches awaiting_review when they pass.
+
+Every tool takes an optional project: a path inside the git repo to work on. It defaults to the directory this server runs in. Tasks dispatched in this session are found by id without it.`;
+
+const ProjectArg = z
+  .string()
+  .optional()
+  .describe(
+    "Path inside the git repo to work on. Defaults to the directory the fanout MCP server runs in.",
+  );
 
 function text(value: unknown): CallToolResult {
   return {
@@ -90,21 +102,35 @@ async function guard(
 }
 
 export function createMcpServer(opts: McpOptions): McpServer {
-  let client: Promise<DaemonClient> | null = null;
-  const daemon = () => {
-    client ??= opts.connect().catch((err) => {
-      client = null;
-      throw err;
-    });
+  const clients = new Map<string, Promise<DaemonClient>>();
+  const taskProjects = new Map<string, string | undefined>();
+  const keyOf = (project: string | undefined) => project ?? "";
+
+  const daemon = (project: string | undefined) => {
+    const key = keyOf(project);
+    let client = clients.get(key);
+    if (!client) {
+      client = opts.connect(project).catch((err) => {
+        clients.delete(key);
+        throw err;
+      });
+      clients.set(key, client);
+    }
     return client;
   };
-  // A failure that is not an HTTP error from the daemon usually means it went away; the next call
-  // finds or starts a new one.
-  const reset = () => {
-    client = null;
+  const tool = (project: string | undefined, fn: (c: DaemonClient) => Promise<CallToolResult>) =>
+    // A failure that is not an HTTP error from the daemon usually means it went away; the next
+    // call finds or starts a new one.
+    guard(
+      async () => fn(await daemon(project)),
+      () => clients.delete(keyOf(project)),
+    );
+  /** The project a task id belongs to, if this session dispatched it. */
+  const projectFor = (id: string, project: string | undefined) => project ?? taskProjects.get(id);
+  const remember = (tasks: TaskView[], project: string | undefined) => {
+    for (const t of tasks) taskProjects.set(t.id, project);
+    return tasks;
   };
-  const tool = (fn: (c: DaemonClient) => Promise<CallToolResult>) =>
-    guard(async () => fn(await daemon()), reset);
 
   const server = new McpServer(
     { name: "fanout", version: opts.version },
@@ -117,9 +143,10 @@ export function createMcpServer(opts: McpOptions): McpServer {
       title: "Dispatch a task",
       description:
         "Start a coding task on a worker model in a new git worktree. Returns at once; use wait_tasks to follow it. The brief must stand on its own: the worker cannot see this conversation.",
-      inputSchema: DispatchInput,
+      inputSchema: DispatchInput.extend({ project: ProjectArg }),
     },
-    (input) => tool(async (c) => text(compact(await c.dispatch(input)))),
+    ({ project, ...input }) =>
+      tool(project, async (c) => text(compact(remember([await c.dispatch(input)], project)[0]!))),
   );
 
   server.registerTool(
@@ -128,26 +155,28 @@ export function createMcpServer(opts: McpOptions): McpServer {
       title: "Dispatch several tasks",
       description:
         "Start several tasks at once. Workers run in parallel up to the configured limit; use dependsOn (ids of tasks already dispatched) for work that must wait for another task to be merged.",
-      inputSchema: z.object({ tasks: z.array(DispatchInput).min(1).max(20) }),
+      inputSchema: z.object({ tasks: z.array(DispatchInput).min(1).max(20), project: ProjectArg }),
     },
-    ({ tasks }) => tool(async (c) => text((await c.dispatchMany(tasks)).map(compact))),
+    ({ tasks, project }) =>
+      tool(project, async (c) => text(remember(await c.dispatchMany(tasks), project).map(compact))),
   );
 
   server.registerTool(
     "task_status",
     {
       title: "Task status",
-      description: "Status of one task, or of all tasks when no id is given.",
+      description: "Status of one task, or of all tasks of the project when no id is given.",
       inputSchema: z.object({
         id: z.string().optional(),
         activeOnly: z.boolean().default(false).describe("Only tasks that are not finished"),
+        project: ProjectArg,
       }),
       annotations: { readOnlyHint: true },
     },
-    ({ id, activeOnly }) =>
-      tool(async (c) =>
-        text(id ? compact(await c.get(id)) : (await c.list({ active: activeOnly })).map(compact)),
-      ),
+    ({ id, activeOnly, project }) =>
+      id
+        ? tool(projectFor(id, project), async (c) => text(compact(await c.get(id))))
+        : tool(project, async (c) => text((await c.list({ active: activeOnly })).map(compact))),
   );
 
   server.registerTool(
@@ -159,18 +188,41 @@ export function createMcpServer(opts: McpOptions): McpServer {
       inputSchema: z.object({
         ids: z.array(z.string()).min(1),
         timeoutSeconds: z.int().min(0).max(600).default(240),
+        project: ProjectArg,
       }),
       annotations: { readOnlyHint: true },
     },
-    ({ ids, timeoutSeconds }) =>
-      tool(async (c) => {
-        const ready = await c.wait({ ids, timeoutMs: timeoutSeconds * 1000 });
-        return text(
-          ready.length
-            ? ready.map(compact)
-            : `No task needed attention within ${timeoutSeconds}s. Still running: ${ids.join(", ")}`,
-        );
-      }),
+    async ({ ids, timeoutSeconds, project }) => {
+      const groups = new Map<string, { project: string | undefined; ids: string[] }>();
+      for (const id of ids) {
+        const p = projectFor(id, project);
+        const g = groups.get(keyOf(p)) ?? { project: p, ids: [] };
+        g.ids.push(id);
+        groups.set(keyOf(p), g);
+      }
+      const timedOut = `No task needed attention within ${timeoutSeconds}s. Still running: ${ids.join(", ")}`;
+      if (groups.size === 1) {
+        const [g] = groups.values();
+        return tool(g!.project, async (c) => {
+          const ready = await c.wait({ ids: g!.ids, timeoutMs: timeoutSeconds * 1000 });
+          return text(ready.length ? ready.map(compact) : timedOut);
+        });
+      }
+      // Tasks in several projects: wait on each daemon and answer with the first that has news.
+      return new Promise<CallToolResult>((resolve) => {
+        let left = groups.size;
+        for (const g of groups.values()) {
+          void tool(g.project, async (c) => {
+            const ready = await c.wait({ ids: g.ids, timeoutMs: timeoutSeconds * 1000 });
+            return ready.length ? text(ready.map(compact)) : text(timedOut);
+          }).then((r) => {
+            left--;
+            const empty = !r.isError && (r.content[0] as { text: string }).text === timedOut;
+            if (!empty || left === 0) resolve(r);
+          });
+        }
+      });
+    },
   );
 
   server.registerTool(
@@ -179,10 +231,11 @@ export function createMcpServer(opts: McpOptions): McpServer {
       title: "Task result",
       description:
         "The worker's summary, the verification checks, the changed files and the diff of a task. Read this before review_task.",
-      inputSchema: z.object({ id: z.string() }),
+      inputSchema: z.object({ id: z.string(), project: ProjectArg }),
       annotations: { readOnlyHint: true },
     },
-    ({ id }) => tool(async (c) => text(formatResult(await c.result(id)))),
+    ({ id, project }) =>
+      tool(projectFor(id, project), async (c) => text(formatResult(await c.result(id)))),
   );
 
   server.registerTool(
@@ -203,10 +256,11 @@ export function createMcpServer(opts: McpOptions): McpServer {
             "For approve; defaults to a conventional commit from the task's kind and title",
           ),
         strategy: z.enum(["squash", "merge", "keep-branch"]).optional().describe("For approve"),
+        project: ProjectArg,
       }),
     },
-    ({ id, action, feedback, reason, commitMessage, strategy }) =>
-      tool(async (c) => {
+    ({ id, action, feedback, reason, commitMessage, strategy, project }) =>
+      tool(projectFor(id, project), async (c) => {
         if (action === "revise" && !feedback?.trim()) {
           return { isError: true, content: [{ type: "text", text: "revise needs feedback" }] };
         }
@@ -226,10 +280,11 @@ export function createMcpServer(opts: McpOptions): McpServer {
       title: "Cancel a task",
       description:
         "Stop a task that is queued or running and remove its worktree. The branch is kept.",
-      inputSchema: z.object({ id: z.string(), reason: z.string().optional() }),
+      inputSchema: z.object({ id: z.string(), reason: z.string().optional(), project: ProjectArg }),
       annotations: { destructiveHint: true },
     },
-    ({ id, reason }) => tool(async (c) => text(compact(await c.cancel(id, reason)))),
+    ({ id, reason, project }) =>
+      tool(projectFor(id, project), async (c) => text(compact(await c.cancel(id, reason)))),
   );
 
   return server;

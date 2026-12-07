@@ -122,3 +122,48 @@ test("reconnects after the daemon goes away", async () => {
   expect(up.isError).toBe(false);
   expect(connects).toBe(2);
 });
+
+test("routes calls to the project a task was dispatched in", async () => {
+  const other = await createHarness();
+  const otherDaemon = startDaemonServer({
+    engine: other.engine,
+    store: other.store,
+    token: "tok",
+    health: () => ({ ok: true }),
+    onShutdown: () => {},
+  });
+  const asked: (string | undefined)[] = [];
+  const server = createMcpServer({
+    version: "test",
+    connect: async (project) => {
+      asked.push(project);
+      const port = project === "other" ? otherDaemon.port : daemon.port;
+      return new DaemonClient(`http://127.0.0.1:${port}`, "tok");
+    },
+  });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  const multi = new Client({ name: "multi", version: "0" });
+  await multi.connect(b);
+  const callIn = async (name: string, args: Record<string, unknown>) => {
+    const r = await multi.callTool({ name, arguments: args });
+    return (r.content as { text: string }[]).map((c) => c.text).join("\n");
+  };
+  try {
+    const { id } = JSON.parse(
+      await callIn("dispatch_task", { title: "x", brief: "y", project: "other" }),
+    );
+    expect(other.store.getTask(id)).not.toBeNull();
+    expect(h.store.getTask(id)).toBeNull();
+    // Follow-up calls find the task's project from its id.
+    const ready = JSON.parse(await callIn("wait_tasks", { ids: [id], timeoutSeconds: 20 }));
+    expect(ready[0].status).toBe("awaiting_review");
+    expect(await callIn("task_result", { id })).toContain("done.txt");
+    expect(JSON.parse(await callIn("task_status", {}))).toEqual([]);
+    expect(asked).toEqual(["other", undefined]);
+  } finally {
+    await multi.close();
+    await otherDaemon.stop(true);
+    await other.cleanup();
+  }
+});

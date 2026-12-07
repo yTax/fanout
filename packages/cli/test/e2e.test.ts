@@ -66,10 +66,11 @@ afterAll(async () => {
 test("mcp starts the daemon, runs a task to merge, and the daemon stops", async () => {
   expect((await cli("daemon", "status")).code).toBe(1);
 
+  // Hosts often start MCP servers outside the repo; the project argument points at it.
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [MAIN, "mcp"],
-    cwd: repo.root,
+    cwd: scratch,
     env,
     stderr: "pipe",
   });
@@ -83,8 +84,14 @@ test("mcp starts the daemon, runs a task to merge, and the daemon stops", async 
   };
 
   try {
+    const outside = await call("task_status", {}).catch((e: Error) => e);
+    expect(String(outside)).toContain("not inside a git repository. Pass project");
     const { id } = JSON.parse(
-      await call("dispatch_task", { title: "Add done file", brief: "Create done.txt." }),
+      await call("dispatch_task", {
+        title: "Add done file",
+        brief: "Create done.txt.",
+        project: repo.root,
+      }),
     );
     const info = readDaemonInfo(repo.root);
     expect(info && isProcessAlive(info.pid)).toBe(true);

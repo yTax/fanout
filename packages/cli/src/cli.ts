@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import { canonicalPath, repoRoot } from "@fanout/core";
 import {
   AlreadyRunningError,
@@ -77,6 +78,20 @@ export function formatTasks(tasks: TaskView[], now = Date.now()): string[] {
       .join("  ")
       .trimEnd();
   return [fmt(header), ...rows.map(fmt)];
+}
+
+async function connectProject(project: string | undefined, ctx: Context) {
+  const dir = project ? resolve(ctx.cwd, project) : ctx.cwd;
+  try {
+    await repoRoot(dir);
+  } catch {
+    throw new Error(
+      project
+        ? `${dir} is not inside a git repository.`
+        : `this MCP server runs in ${dir}, which is not inside a git repository. Pass project: the path of the repo to work on.`,
+    );
+  }
+  return ensureDaemon({ cwd: dir, command: ctx.self, env: ctx.env });
 }
 
 async function project(ctx: Context): Promise<string> {
@@ -183,7 +198,7 @@ export async function run(
         // stdout carries the MCP protocol, so nothing else may be written to it.
         await serveStdio({
           version: DAEMON_VERSION,
-          connect: () => ensureDaemon({ cwd: ctx.cwd, command: ctx.self, env: ctx.env }),
+          connect: (project) => connectProject(project, ctx),
         });
         return 0;
       case "status": {
