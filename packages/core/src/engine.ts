@@ -1,10 +1,12 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  AnswerInput,
   ATTENTION_STATUSES,
   type Config,
   DispatchInput,
   isTerminal,
+  type PendingQuestion,
   ReviewInput,
   resolveContract,
   type Task,
@@ -32,7 +34,12 @@ import { parseModelRef, type WorkerBackend, type WorkerEvent } from "./opencode/
 import { PriceBook } from "./pricing.ts";
 import {
   type AttemptFailure,
+  parseQuestionMarker,
+  renderAnswer,
   renderEscalation,
+  renderPlanApproved,
+  renderPlanBrief,
+  renderPlanRevision,
   renderRetry,
   renderRevision,
   renderWorkerBrief,
@@ -79,6 +86,9 @@ const DEAD_DEPENDENCY: readonly TaskStatus[] = ["failed", "rejected", "cancelled
 const DIFF_PREVIEW_LINES = 400;
 const TEXT_EVENT_LIMIT = 4000;
 const ESCALATION_DIFF_LINES = 300;
+// OpenCode's built-in agents: plan cannot edit files, build can.
+const PLAN_AGENT = "plan";
+const BUILD_AGENT = "build";
 
 interface CurrentAttempt {
   attemptId: number;
@@ -153,6 +163,10 @@ export class TaskEngine {
   /** Spending since this time counts against budget.sessionMaxUsd. */
   private readonly startedAt = Date.now();
   private readonly deadlines = new Map<string, ReturnType<typeof setTimeout>>();
+  /** When a task started waiting for an answer to a question its worker is blocked on. */
+  private readonly pausedAt = new Map<string, number>();
+  /** Time spent blocked on questions, which does not count toward maxDurationMin. */
+  private readonly pausedMs = new Map<string, number>();
 
   private readonly sessions = new Map<string, string>();
   private readonly current = new Map<string, CurrentAttempt>();
@@ -200,7 +214,8 @@ export class TaskEngine {
    */
   private async recover(): Promise<void> {
     const stranded = ["preparing", "verifying", "retrying", "escalating", "revising"] as const;
-    for (const task of this.store.listTasks({ status: [...stranded, "approved", "running"] })) {
+    const live = ["running", "needs_input"] as const;
+    for (const task of this.store.listTasks({ status: [...stranded, "approved", ...live] })) {
       const open = this.store.listAttempts(task.id).find((a) => a.outcome === "running");
       if (task.status === "approved") {
         const landed =
@@ -218,7 +233,9 @@ export class TaskEngine {
             reason: "the daemon stopped during the merge; check the base branch and approve again",
           });
         }
-      } else if (task.status !== "running") {
+      } else if (task.status === "needs_input" && !open) {
+        // Waiting on a question the worker asked in its reply: nothing runs.
+      } else if (task.status !== "running" && task.status !== "needs_input") {
         if (open) this.store.finishAttempt(open.id, "interrupted");
         this.store.transition(task.id, "interrupted", {
           reason: `the daemon stopped while the task was ${task.status}`,
@@ -233,6 +250,7 @@ export class TaskEngine {
           costAtStart: Math.max(0, (info?.costUsd ?? 0) - open.costUsd),
           tokensAtStart: subtractTokens(info?.tokens ?? ZERO_TOKENS, open.tokens),
         });
+        if (task.status === "needs_input") this.pausedAt.set(task.id, Date.now());
       }
     }
     await this.reconcileRunning({ afterRestart: true });
@@ -395,13 +413,32 @@ export class TaskEngine {
           return;
         }
       }
-      await this.launch(id, renderWorkerBrief(this.requireTask(id), wt.path));
+      const prepared = this.requireTask(id);
+      await this.launch(id, this.firstPrompt(prepared, wt.path), {
+        agent: this.planning(prepared) ? PLAN_AGENT : undefined,
+      });
     } catch (err) {
       this.fail(id, `could not start the worker: ${(err as Error).message}`);
     }
   }
 
-  private async launch(id: string, prompt: string): Promise<void> {
+  /** True while a plan_first task has no approved plan yet. */
+  private planning(task: Task): boolean {
+    return (
+      task.interactionMode === "plan_first" &&
+      !this.store.events({ taskId: task.id }).some((e) => e.type === "plan.approved")
+    );
+  }
+
+  /** The first prompt of a task; an escalation repeats it for the next model. */
+  private firstPrompt(task: Task, directory: string): string {
+    const opts = { nativeQuestions: this.backend.capabilities.questions };
+    return this.planning(task)
+      ? renderPlanBrief(task, directory, opts)
+      : renderWorkerBrief(task, directory, opts);
+  }
+
+  private async launch(id: string, prompt: string, opts: { agent?: string } = {}): Promise<void> {
     const task = this.requireTask(id);
     const directory = task.worktreePath;
     if (!directory) throw new Error(`task ${id} has no worktree`);
@@ -421,8 +458,11 @@ export class TaskEngine {
           interactionMode: task.interactionMode,
         }),
         metadata: { fanoutTask: id },
+        ...(opts.agent ? { agent: opts.agent } : {}),
       });
       sessionId = session.id;
+    } else if (opts.agent) {
+      await this.backend.switchAgent(sessionId, directory, opts.agent);
     }
     this.sessions.set(sessionId, id);
     const info = await this.backend.getSession(sessionId, directory);
@@ -433,7 +473,7 @@ export class TaskEngine {
       costAtStart: info?.costUsd ?? 0,
       tokensAtStart: info?.tokens ?? ZERO_TOKENS,
     });
-    this.store.transition(id, "running", { patch: { sessionId } });
+    this.store.transition(id, "running", { patch: { sessionId, pendingQuestion: null } });
     this.armDeadline(id, attempt.id);
     await this.backend.prompt(sessionId, directory, prompt);
   }
@@ -443,9 +483,10 @@ export class TaskEngine {
     clearTimeout(this.deadlines.get(id));
     const task = this.requireTask(id);
     const limitMs = task.contract.maxDurationMin * 60_000;
-    const usedMs = this.store
-      .listAttempts(id)
-      .reduce((sum, a) => sum + (a.endedAt === null ? 0 : a.endedAt - a.startedAt), 0);
+    const now = Date.now();
+    const usedMs =
+      this.store.listAttempts(id).reduce((sum, a) => sum + ((a.endedAt ?? now) - a.startedAt), 0) -
+      (this.pausedMs.get(id) ?? 0);
     const timer = setTimeout(
       () => {
         this.deadlines.delete(id);
@@ -511,6 +552,15 @@ export class TaskEngine {
       case "question":
         void this.withTask(id, () => this.onQuestion(id, e.question));
         break;
+      case "question.closed":
+        void this.withTask(id, async () => {
+          const t = this.requireTask(id);
+          const q = t.pendingQuestion;
+          if (t.status === "needs_input" && q?.source === "form" && q.formId === e.formId) {
+            this.resume(id, "the question was answered in OpenCode");
+          }
+        });
+        break;
       case "permission":
         void this.withTask(id, () => this.onPermission(id, e));
         break;
@@ -559,8 +609,34 @@ export class TaskEngine {
   ): Promise<void> {
     const task = this.requireTask(id);
     if (!task.worktreePath) return;
-    // Interactive modes arrive with phase 4; until then a question gets a standard reply so the
-    // worker is never left waiting.
+    if (task.interactionMode !== "review_at_end" && task.status === "running") {
+      const { fields } = question;
+      const describe = (f: (typeof fields)[number]) =>
+        f.description && f.description !== f.title ? `${f.title}\n${f.description}` : f.title;
+      const text =
+        fields.length === 1
+          ? describe(fields[0]!)
+          : fields.map((f, i) => `${i + 1}. ${describe(f)}`).join("\n");
+      const options = fields.length === 1 ? fields[0]!.options : [];
+      this.store.addEvent(id, "worker.question", { source: "form", question: text });
+      this.clearDeadline(id);
+      this.pausedAt.set(id, Date.now());
+      this.store.transition(id, "needs_input", {
+        reason: "the worker asked a question",
+        patch: {
+          pendingQuestion: {
+            source: "form",
+            formId: question.formId,
+            question: text,
+            ...(options.length ? { options } : {}),
+            askedAt: Date.now(),
+          },
+        },
+      });
+      return;
+    }
+    // Without an interactive mode the question tool is denied; this covers a worker that asks
+    // anyway, so it is never left waiting.
     const answer = Object.fromEntries(
       question.fields.map((f) => [
         f.key,
@@ -598,9 +674,17 @@ export class TaskEngine {
     id: string,
     e: Extract<WorkerEvent, { type: "execution.ended" }>,
   ): Promise<void> {
-    const task = this.requireTask(id);
+    let task = this.requireTask(id);
+    // The session stopped while blocked on a question form (aborted in OpenCode, for example).
+    if (task.status === "needs_input" && task.pendingQuestion?.source === "form") {
+      this.resume(id, "the worker stopped waiting for an answer");
+      task = this.requireTask(id);
+    }
     if (task.status !== "running") return;
-    if (e.outcome === "succeeded") return this.verifyAttempt(id);
+    if (e.outcome === "succeeded") {
+      if (task.interactionMode !== "review_at_end" && (await this.askedInReply(task))) return;
+      return this.verifyAttempt(id);
+    }
     if (e.outcome === "interrupted") {
       if (this.cancelling.has(id)) return;
       const cur = this.current.get(id);
@@ -616,6 +700,134 @@ export class TaskEngine {
     if (cur) this.store.finishAttempt(cur.attemptId, "failed");
     this.current.delete(id);
     await this.afterFailure(id, { kind: "worker", error: e.error ?? "unknown error" });
+  }
+
+  /**
+   * Looks for a question, or a plan in plan_first, at the end of the worker's turn, and hands
+   * it to the orchestrator. Returns true when the task now waits for an answer or was failed.
+   */
+  private async askedInReply(task: Task): Promise<boolean> {
+    const reply =
+      task.sessionId && task.worktreePath
+        ? await this.backend.lastAssistantText(task.sessionId, task.worktreePath).catch(() => null)
+        : null;
+    const marker = reply ? parseQuestionMarker(reply) : null;
+    if (marker) {
+      this.waitForAnswer(task.id, "the worker asked a question", { source: "marker", ...marker });
+      return true;
+    }
+    if (!this.planning(task)) return false;
+    const cur = this.current.get(task.id);
+    if (!reply?.trim()) {
+      if (cur) this.store.finishAttempt(cur.attemptId, "failed");
+      this.current.delete(task.id);
+      await this.afterFailure(task.id, { kind: "worker", error: "the reply contained no plan" });
+      return true;
+    }
+    this.store.addEvent(task.id, "plan.proposed", { plan: reply });
+    this.waitForAnswer(task.id, "the worker proposed a plan", {
+      source: "plan",
+      question: "Approve this plan, or send it back with changes.",
+      context: reply,
+    });
+    return true;
+  }
+
+  private waitForAnswer(
+    id: string,
+    reason: string,
+    question: Omit<PendingQuestion, "askedAt">,
+  ): void {
+    const cur = this.current.get(id);
+    if (cur) this.store.finishAttempt(cur.attemptId, "asked");
+    this.current.delete(id);
+    this.clearDeadline(id);
+    if (question.source !== "plan") {
+      this.store.addEvent(id, "worker.question", {
+        source: question.source,
+        question: question.question,
+      });
+    }
+    this.store.transition(id, "needs_input", {
+      reason,
+      patch: { pendingQuestion: { ...question, askedAt: Date.now() } },
+    });
+  }
+
+  /** The worker is running again after waiting on a question form. */
+  private resume(id: string, reason: string): void {
+    const since = this.pausedAt.get(id);
+    if (since !== undefined) {
+      this.pausedMs.set(id, (this.pausedMs.get(id) ?? 0) + Date.now() - since);
+      this.pausedAt.delete(id);
+    }
+    this.store.transition(id, "running", { reason, patch: { pendingQuestion: null } });
+    const cur = this.current.get(id);
+    if (cur) this.armDeadline(id, cur.attemptId);
+  }
+
+  private clearDeadline(id: string): void {
+    clearTimeout(this.deadlines.get(id));
+    this.deadlines.delete(id);
+  }
+
+  answer(id: string, raw: unknown): Promise<TaskView> {
+    const input = parse(AnswerInput, raw);
+    return this.withTask(id, async () => {
+      const task = this.requireTask(id);
+      const question = task.pendingQuestion;
+      if (task.status !== "needs_input" || !question) {
+        throw new EngineError(
+          `task ${id} is ${task.status}, not waiting for an answer`,
+          "conflict",
+        );
+      }
+      const text = input.answer?.trim() ?? "";
+
+      if (question.source === "plan") {
+        if (input.approve) {
+          this.store.addEvent(id, "plan.approved", { edits: text || null });
+          await this.relaunch(id, renderPlanApproved(text), { agent: BUILD_AGENT });
+        } else {
+          if (!text) throw new EngineError("answer is required to send a plan back", "invalid");
+          this.store.addEvent(id, "plan.revise", { feedback: text });
+          await this.relaunch(id, renderPlanRevision(text));
+        }
+        return this.view(id);
+      }
+
+      if (!text) throw new EngineError("answer is required", "invalid");
+      this.store.addEvent(id, "question.answered", { answer: text });
+      if (question.source === "form" && task.sessionId && task.worktreePath) {
+        const forms = await this.backend
+          .pendingQuestions(task.sessionId, task.worktreePath)
+          .catch(() => []);
+        const form = forms.find((f) => f.formId === question.formId);
+        if (form) {
+          const answer = Object.fromEntries(form.fields.map((f) => [f.key, text]));
+          await this.backend.answerQuestion(task.sessionId, task.worktreePath, form.formId, answer);
+          this.resume(id, "question answered");
+          return this.view(id);
+        }
+        // The form is gone, for example because OpenCode restarted; the answer goes in a new
+        // prompt to the same session.
+        for (const a of this.store.listAttempts(id)) {
+          if (a.outcome === "running") this.store.finishAttempt(a.id, "interrupted");
+        }
+        this.current.delete(id);
+        this.pausedAt.delete(id);
+      }
+      await this.relaunch(id, renderAnswer(text));
+      return this.view(id);
+    });
+  }
+
+  private async relaunch(id: string, prompt: string, opts?: { agent?: string }): Promise<void> {
+    try {
+      await this.launch(id, prompt, opts);
+    } catch (err) {
+      this.fail(id, `could not resume the worker: ${(err as Error).message}`);
+    }
   }
 
   /**
@@ -660,9 +872,11 @@ export class TaskEngine {
         patch: { model: next, sessionId: null },
       });
       try {
+        const escalated = this.requireTask(id);
         await this.launch(
           id,
-          renderEscalation(this.requireTask(id), task.worktreePath, failure, diff),
+          renderEscalation(this.firstPrompt(escalated, task.worktreePath), failure, diff),
+          { agent: this.planning(escalated) ? PLAN_AGENT : undefined },
         );
       } catch (err) {
         this.fail(id, `could not start ${next}: ${(err as Error).message}`);

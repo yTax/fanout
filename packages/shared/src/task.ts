@@ -100,6 +100,8 @@ export const AttemptOutcome = z.enum([
   "failed",
   "cancelled",
   "interrupted",
+  /** The worker ended its turn with a question or, in plan_first, a plan. */
+  "asked",
 ]);
 export type AttemptOutcome = z.infer<typeof AttemptOutcome>;
 

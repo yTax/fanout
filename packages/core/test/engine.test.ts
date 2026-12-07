@@ -638,3 +638,161 @@ describe("retries and escalation", () => {
     );
   });
 });
+
+describe("questions and plans", () => {
+  const ask: Parameters<typeof h.fake.enqueue>[0] = (ctx) => {
+    ctx.usage(0.001, 100, 10);
+    ctx.reply(
+      "I need a decision.\n\n<<QUESTION>>\nquestion: Which file name?\noptions: done.txt | finished.txt\ncontext: The brief names both.\n<<END>>",
+    );
+  };
+  const proposePlan =
+    (plan: string): Parameters<typeof h.fake.enqueue>[0] =>
+    (ctx) => {
+      ctx.usage(0.001, 100, 10);
+      ctx.reply(plan);
+    };
+  const sessionOf = (id: string) => h.fake.sessions.get(h.store.requireTask(id).sessionId!)!;
+  const outcomes = (id: string) => h.store.listAttempts(id).map((a) => a.outcome);
+
+  test("a question from the worker's tool waits for the answer in the same turn", async () => {
+    h = await createHarness();
+    h.fake.enqueue(scripts.askThenWrite("Which color?", ["red", "blue"]));
+    const view = await h.engine.dispatch({ ...brief, mode: "ask_when_unsure" });
+    await h.waitForStatus(view.id, "needs_input");
+    expect(h.engine.view(view.id).pendingQuestion).toMatchObject({
+      source: "form",
+      question: "Which color?",
+      options: ["red", "blue"],
+    });
+
+    const answered = await h.engine.answer(view.id, { answer: "blue" });
+    expect(answered.status).toBe("running");
+    expect(answered.pendingQuestion).toBeNull();
+    await h.waitForStatus(view.id, "awaiting_review");
+    expect(
+      await git(h.repo.root, ["show", `${h.store.requireTask(view.id).branch}:answer.txt`]),
+    ).toBe("blue\n");
+    expect(sessionOf(view.id).prompts).toHaveLength(1);
+    expect(outcomes(view.id)).toEqual(["passed"]);
+  });
+
+  test("time spent waiting for an answer does not count toward the time limit", async () => {
+    h = await createHarness({ contract: { maxDurationMin: 0.01 } });
+    h.fake.enqueue(scripts.askThenWrite());
+    const view = await h.engine.dispatch({ ...brief, mode: "ask_when_unsure" });
+    await h.waitForStatus(view.id, "needs_input");
+    await Bun.sleep(900);
+    expect(h.store.requireTask(view.id).status).toBe("needs_input");
+    await h.engine.answer(view.id, { answer: "red" });
+    await h.waitForStatus(view.id, "awaiting_review");
+  });
+
+  test("a question answered in OpenCode itself lets the task run on", async () => {
+    h = await createHarness();
+    h.fake.enqueue(scripts.askThenWrite());
+    const view = await h.engine.dispatch({ ...brief, mode: "ask_when_unsure" });
+    await h.waitForStatus(view.id, "needs_input");
+    const task = h.store.requireTask(view.id);
+    const formId = task.pendingQuestion!.formId!;
+    await h.backend.answerQuestion(task.sessionId!, task.worktreePath!, formId, { q0: "red" });
+    await h.waitForStatus(view.id, "awaiting_review");
+    expect(h.store.requireTask(view.id).statusReason).not.toContain("question");
+  });
+
+  test("a question block in the reply is answered with a new prompt to the same session", async () => {
+    h = await createHarness();
+    h.fake.enqueue(ask, scripts.succeed());
+    const view = await h.engine.dispatch({ ...brief, mode: "ask_when_unsure" });
+    await h.waitForStatus(view.id, "needs_input");
+    expect(h.engine.view(view.id).pendingQuestion).toMatchObject({
+      source: "marker",
+      question: "Which file name?",
+      options: ["done.txt", "finished.txt"],
+      context: "The brief names both.",
+    });
+    expect(outcomes(view.id)).toEqual(["asked"]);
+
+    await h.engine.answer(view.id, { answer: "done.txt" });
+    await h.waitForStatus(view.id, "awaiting_review");
+    const session = sessionOf(view.id);
+    expect(session.prompts).toHaveLength(2);
+    expect(session.prompts[1]).toStartWith("The answer to your question:\n\ndone.txt\n");
+    expect(outcomes(view.id)).toEqual(["asked", "passed"]);
+  });
+
+  test("a question survives a daemon restart", async () => {
+    h = await createHarness();
+    h.fake.enqueue(ask, scripts.succeed());
+    const view = await h.engine.dispatch({ ...brief, mode: "ask_when_unsure" });
+    await h.waitForStatus(view.id, "needs_input");
+    await h.restart();
+    expect(h.store.requireTask(view.id).status).toBe("needs_input");
+    await h.engine.answer(view.id, { answer: "done.txt" });
+    await h.waitForStatus(view.id, "awaiting_review");
+  });
+
+  test("question blocks are ignored in review_at_end", async () => {
+    h = await createHarness();
+    h.fake.enqueue((ctx) => {
+      ctx.writeFile("done.txt", "done\n");
+      ctx.reply("<<QUESTION>>\nquestion: Anything?\n<<END>>");
+    });
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "awaiting_review");
+  });
+
+  test("answers are checked", async () => {
+    h = await createHarness();
+    h.fake.enqueue(ask);
+    const view = await h.engine.dispatch({ ...brief, mode: "ask_when_unsure" });
+    const early = await h.engine.answer(view.id, { answer: "x" }).catch((e) => e);
+    expect(early.code).toBe("conflict");
+    await h.waitForStatus(view.id, "needs_input");
+    const empty = await h.engine.answer(view.id, { answer: "  " }).catch((e) => e);
+    expect(empty).toBeInstanceOf(EngineError);
+    expect(empty.code).toBe("invalid");
+  });
+
+  test("plan_first plans with the plan agent, then builds with the build agent", async () => {
+    h = await createHarness();
+    h.fake.enqueue(proposePlan("1. Add done.txt.\n2. Nothing else."), scripts.succeed());
+    const view = await h.engine.dispatch({ ...brief, mode: "plan_first" });
+    await h.waitForStatus(view.id, "needs_input");
+    const session = sessionOf(view.id);
+    expect(session.agent).toBe("plan");
+    expect(session.prompts[0]).toContain("## First, a plan");
+    expect(h.engine.view(view.id).pendingQuestion).toMatchObject({
+      source: "plan",
+      context: "1. Add done.txt.\n2. Nothing else.",
+    });
+
+    await h.engine.answer(view.id, { answer: "Also keep it to one line." });
+    await h.waitForStatus(view.id, "awaiting_review");
+    expect(session.agent).toBe("build");
+    expect(session.prompts[1]).toStartWith(
+      "Your plan is approved. Make these changes to it first:\n\nAlso keep it to one line.",
+    );
+    expect(outcomes(view.id)).toEqual(["asked", "passed"]);
+  });
+
+  test("a plan sent back comes back revised before anything is built", async () => {
+    h = await createHarness();
+    h.fake.enqueue(proposePlan("Plan A"), proposePlan("Plan B"), scripts.succeed());
+    const view = await h.engine.dispatch({ ...brief, mode: "plan_first" });
+    await h.waitForStatus(view.id, "needs_input");
+    const missing = await h.engine.answer(view.id, { approve: false }).catch((e) => e);
+    expect(missing.code).toBe("invalid");
+
+    await h.engine.answer(view.id, { approve: false, answer: "Use a different name." });
+    await h.waitForStatus(view.id, "needs_input");
+    expect(h.engine.view(view.id).pendingQuestion?.context).toBe("Plan B");
+    const session = sessionOf(view.id);
+    expect(session.agent).toBe("plan");
+    expect(session.prompts[1]).toContain("Use a different name.");
+
+    await h.engine.answer(view.id, {});
+    await h.waitForStatus(view.id, "awaiting_review");
+    expect(outcomes(view.id)).toEqual(["asked", "asked", "passed"]);
+  });
+});

@@ -37,6 +37,20 @@ export const ReviewInput = z.discriminatedUnion("action", [
 ]);
 export type ReviewInput = z.input<typeof ReviewInput>;
 
+export const AnswerInput = z.strictObject({
+  answer: z
+    .string()
+    .optional()
+    .describe(
+      "The answer to the question. For a plan: changes to make before building it, or the feedback when approve is false",
+    ),
+  approve: z
+    .boolean()
+    .default(true)
+    .describe("Plans only: false sends the plan back with the answer as feedback"),
+});
+export type AnswerInput = z.input<typeof AnswerInput>;
+
 export const WaitInput = z.strictObject({
   ids: z.array(z.string()).min(1),
   timeoutMs: z.int().min(0).max(600_000).default(240_000),
