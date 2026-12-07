@@ -1,7 +1,14 @@
 /// <reference path="../text-modules.d.ts" />
-import type { Task } from "@fanout/shared";
+import type { Task, VerificationResult } from "@fanout/shared";
+import escalate from "./escalate.md" with { type: "text" };
+import retry from "./retry.md" with { type: "text" };
 import revise from "./revise.md" with { type: "text" };
 import worker from "./worker.md" with { type: "text" };
+
+/** Why an attempt did not pass: fanout's checks failed, or the model call itself did. */
+export type AttemptFailure =
+  | { kind: "verification"; result: VerificationResult }
+  | { kind: "worker"; error: string };
 
 export function fill(template: string, values: Record<string, string>): string {
   return template.replace(/\{\{(\w+)\}\}/g, (match, key: string) => values[key] ?? match);
@@ -42,4 +49,35 @@ export function renderWorkerBrief(task: Task, directory: string): string {
 
 export function renderRevision(feedback: string): string {
   return fill(revise, { feedback: feedback.trim() });
+}
+
+export function describeFailure(failure: AttemptFailure): string {
+  if (failure.kind === "worker") return `The model call failed: ${failure.error}`;
+  return failure.result.checks
+    .filter((c) => !c.passed)
+    .map((c) => {
+      const lines = [`- ${c.name}: ${c.detail}`];
+      if (c.command) lines.push(`  Command: \`${c.command}\``);
+      if (c.tail?.trim()) lines.push("", "```", c.tail.trimEnd(), "```");
+      return lines.join("\n");
+    })
+    .join("\n\n");
+}
+
+export function renderRetry(failure: AttemptFailure): string {
+  return fill(retry, { failures: describeFailure(failure) });
+}
+
+/** The prompt for the next model on the ladder, which starts a fresh session. */
+export function renderEscalation(
+  task: Task,
+  directory: string,
+  failure: AttemptFailure,
+  diff: string,
+): string {
+  return fill(escalate, {
+    brief: renderWorkerBrief(task, directory),
+    failures: describeFailure(failure),
+    diff: diff.trim() ? `\`\`\`diff\n${diff.trimEnd()}\n\`\`\`` : "No changes were made.",
+  });
 }

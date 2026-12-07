@@ -1,6 +1,14 @@
 import { expect, test } from "bun:test";
 import { Config, resolveContract, type Task, ZERO_TOKENS } from "@fanout/shared";
-import { fill, renderRevision, renderWorkerBrief } from "../src/prompts/index.ts";
+import {
+  type AttemptFailure,
+  describeFailure,
+  fill,
+  renderEscalation,
+  renderRetry,
+  renderRevision,
+  renderWorkerBrief,
+} from "../src/prompts/index.ts";
 
 const task: Task = {
   id: "t1",
@@ -70,4 +78,45 @@ test("revision prompt carries the feedback", () => {
 
 test("fill leaves unknown placeholders alone and does not re-expand values", () => {
   expect(fill("{{a}} {{b}}", { a: "{{b}}" })).toBe("{{b}} {{b}}");
+});
+
+const failedChecks: AttemptFailure = {
+  kind: "verification",
+  result: {
+    passed: false,
+    summary: "failed: test",
+    files: [],
+    checks: [
+      { name: "changes", passed: true, detail: "1 file changed" },
+      {
+        name: "test",
+        passed: false,
+        detail: "exit code 1",
+        command: "bun test",
+        tail: "expected 2, got 3\n",
+      },
+    ],
+  },
+};
+
+test("a failure lists only the checks that failed, with their output", () => {
+  const text = describeFailure(failedChecks);
+  expect(text).toBe("- test: exit code 1\n  Command: `bun test`\n\n```\nexpected 2, got 3\n```");
+  expect(describeFailure({ kind: "worker", error: "rate limited" })).toBe(
+    "The model call failed: rate limited",
+  );
+});
+
+test("retry prompt carries the failures and forbids weakening the checks", () => {
+  const text = renderRetry(failedChecks);
+  expect(text).toContain("- test: exit code 1");
+  expect(text).toContain("Do not weaken, skip or delete tests");
+});
+
+test("escalation prompt repeats the brief and shows the earlier work", () => {
+  const text = renderEscalation(task, "/wt/t1", failedChecks, "+added line\n");
+  expect(text).toContain("# Task: Add a --json flag");
+  expect(text).toContain("## Earlier attempts");
+  expect(text).toContain("```diff\n+added line\n```");
+  expect(renderEscalation(task, "/wt/t1", failedChecks, "")).toContain("No changes were made.");
 });
