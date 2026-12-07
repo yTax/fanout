@@ -6,8 +6,8 @@ git worktree against a contract (commands that must pass, path and cost limits).
 the contract checks itself, retries or escalates to another model on failure, and returns a
 verified diff for review.
 
-Status: early development. Dispatch, verification, retries, escalation, cost limits, review
-and merge work. Interactive questions (`ask_when_unsure`, `plan_first`) are not done yet.
+Status: early development. Dispatch, verification, retries, escalation, cost limits,
+questions, plans, review and merge work.
 
 ## Requirements
 
@@ -47,6 +47,7 @@ on Windows), not into the project.
 | `wait_tasks`     | Block until a task needs review or input, fails or finishes.           |
 | `task_status`    | Status of one task or of all tasks.                                    |
 | `task_result`    | Worker summary, check results, changed files and diff.                 |
+| `answer_task`    | Answer a worker's question, or approve or send back its plan.          |
 | `review_task`    | `approve` merges into the base branch; `revise` or `reject` otherwise. |
 | `cancel_task`    | Stop a task and remove its worktree. The branch is kept.               |
 | `usage_report`   | Worker costs for the session and the project, per model and per task.  |
@@ -56,6 +57,22 @@ and `test` commands in the worktree and they passed. Approving squash-merges the
 into its base branch. If the base branch is checked out, fanout fast-forwards that checkout
 with `git merge --ff-only`, which refuses rather than overwrite uncommitted changes to the
 files the task touched; commit or stash them and approve again.
+
+## Interaction modes
+
+Set with `interaction.mode` in the config, or per task with `mode` on `dispatch_task`.
+
+- `review_at_end` (default): the worker does not ask questions. It decides and lists its
+  assumptions, and you review the verified diff.
+- `ask_when_unsure`: a worker blocked on an ambiguity can ask. The task goes to `needs_input`
+  with the question, and `answer_task` sends the answer to the same session. Workers ask with
+  OpenCode's question tool, or, without one, by ending their reply with a
+  `<<QUESTION>> ... <<END>>` block. Time spent waiting for an answer does not count toward
+  `contract.maxDurationMin`.
+- `plan_first`: the worker starts with OpenCode's read-only `plan` agent and replies with an
+  implementation plan. The task goes to `needs_input` with the plan. `answer_task` approves it,
+  optionally with changes, and the same session builds it with the `build` agent; with
+  `approve: false` the feedback goes back for a revised plan.
 
 ## Retries, escalation and costs
 
