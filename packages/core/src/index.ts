@@ -7,6 +7,7 @@ export * from "./ids.ts";
 export * from "./merge.ts";
 export * from "./opencode/index.ts";
 export * from "./paths.ts";
+export * from "./pricing.ts";
 export * from "./prompts/index.ts";
 export * from "./sandbox.ts";
 export * from "./shell.ts";

@@ -17,10 +17,18 @@ import {
   ZERO_TOKENS,
 } from "@fanout/shared";
 import type { z } from "zod";
+import { formatUsd, priceTokens, sumTokens } from "./cost.ts";
 import type { FanoutEvent } from "./events.ts";
 import { branchExists, currentBranch } from "./git.ts";
-import { commitWorktree, defaultCommitMessage, IntegrationError, integrate } from "./merge.ts";
+import {
+  alreadyIntegrated,
+  commitWorktree,
+  defaultCommitMessage,
+  IntegrationError,
+  integrate,
+} from "./merge.ts";
 import { parseModelRef, type WorkerBackend, type WorkerEvent } from "./opencode/types.ts";
+import { PriceBook } from "./pricing.ts";
 import { renderRevision, renderWorkerBrief } from "./prompts/index.ts";
 import { workerPermissions } from "./sandbox.ts";
 import { runShell } from "./shell.ts";
@@ -32,7 +40,7 @@ export class EngineError extends Error {
   override name = "EngineError";
   constructor(
     message: string,
-    readonly code: "invalid" | "not_found" | "conflict",
+    readonly code: "invalid" | "not_found" | "conflict" | "budget",
   ) {
     super(message);
   }
@@ -82,14 +90,8 @@ function subtractTokens(a: TokenUsage, b: TokenUsage): TokenUsage {
   };
 }
 
-function addTokens(a: TokenUsage, b: TokenUsage): TokenUsage {
-  return {
-    input: a.input + b.input,
-    output: a.output + b.output,
-    reasoning: a.reasoning + b.reasoning,
-    cacheRead: a.cacheRead + b.cacheRead,
-    cacheWrite: a.cacheWrite + b.cacheWrite,
-  };
+function hasTokens(t: TokenUsage): boolean {
+  return t.input + t.output + t.reasoning + t.cacheRead + t.cacheWrite > 0;
 }
 
 function parse<T extends z.ZodType>(schema: T, raw: unknown): z.output<T> {
@@ -119,6 +121,7 @@ export function toTaskView(task: Task, attempts: number): TaskView {
     pendingQuestion: task.pendingQuestion,
     attempts,
     costUsd: task.costUsd,
+    costEstimated: task.costEstimated,
     tokens: task.tokens,
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
@@ -137,6 +140,10 @@ export class TaskEngine {
   private readonly repoRoot: string;
   private readonly stateDir: string;
   private readonly commandTimeoutMs: number;
+  private readonly prices: PriceBook;
+  /** Spending since this time counts against budget.sessionMaxUsd. */
+  private readonly startedAt = Date.now();
+  private readonly deadlines = new Map<string, ReturnType<typeof setTimeout>>();
 
   private readonly sessions = new Map<string, string>();
   private readonly current = new Map<string, CurrentAttempt>();
@@ -157,9 +164,11 @@ export class TaskEngine {
     this.repoRoot = opts.repoRoot;
     this.stateDir = opts.stateDir;
     this.commandTimeoutMs = opts.commandTimeoutMs ?? 10 * 60_000;
+    this.prices = new PriceBook(opts.backend, opts.config);
   }
 
   async start(): Promise<void> {
+    void this.prices.load();
     for (const t of this.store.listTasks()) {
       if (t.sessionId && !isTerminal(t.status)) this.sessions.set(t.sessionId, t.id);
     }
@@ -185,9 +194,21 @@ export class TaskEngine {
     for (const task of this.store.listTasks({ status: [...stranded, "approved", "running"] })) {
       const open = this.store.listAttempts(task.id).find((a) => a.outcome === "running");
       if (task.status === "approved") {
-        this.store.transition(task.id, "awaiting_review", {
-          reason: "the daemon stopped during the merge; check the base branch and approve again",
-        });
+        const landed =
+          task.branch !== null &&
+          (await alreadyIntegrated(this.repoRoot, task.baseBranch, task.branch).catch(() => false));
+        if (landed) {
+          const leftover = await this.cleanup(task, { deleteBranch: true });
+          const reason = `merged into ${task.baseBranch} before the daemon stopped`;
+          this.store.transition(task.id, "merged", {
+            reason: leftover ? `${reason}; ${leftover}` : reason,
+            patch: { worktreePath: leftover ? task.worktreePath : null },
+          });
+        } else {
+          this.store.transition(task.id, "awaiting_review", {
+            reason: "the daemon stopped during the merge; check the base branch and approve again",
+          });
+        }
       } else if (task.status !== "running") {
         if (open) this.store.finishAttempt(open.id, "interrupted");
         this.store.transition(task.id, "interrupted", {
@@ -211,6 +232,8 @@ export class TaskEngine {
   async stop(): Promise<void> {
     this.stopped = true;
     this.unsubscribe?.();
+    for (const timer of this.deadlines.values()) clearTimeout(timer);
+    this.deadlines.clear();
     await this.idle();
   }
 
@@ -255,8 +278,21 @@ export class TaskEngine {
       .map((t) => toTaskView(t, this.attemptCount(t.id)));
   }
 
+  /** Spending since the daemon started, which budget.sessionMaxUsd limits. */
+  sessionSpend(): number {
+    return this.store.spendSince(this.startedAt);
+  }
+
   async dispatch(raw: unknown): Promise<TaskView> {
     const input = parse(DispatchInput, raw);
+    const spent = this.sessionSpend();
+    const budget = this.config.budget.sessionMaxUsd;
+    if (spent >= budget) {
+      throw new EngineError(
+        `session budget reached: ${formatUsd(spent)} spent since the daemon started, budget.sessionMaxUsd is ${formatUsd(budget)}`,
+        "budget",
+      );
+    }
     const model = input.model ?? this.config.workers.default;
     if (!this.config.workers.models[model]) {
       const known = Object.keys(this.config.workers.models).join(", ");
@@ -353,6 +389,7 @@ export class TaskEngine {
     const worker = this.config.workers.models[task.model];
     if (!worker) throw new Error(`worker '${task.model}' is no longer configured`);
 
+    await this.prices.load();
     let sessionId = task.sessionId;
     if (!sessionId) {
       const session = await this.backend.createSession({
@@ -378,7 +415,44 @@ export class TaskEngine {
       tokensAtStart: info?.tokens ?? ZERO_TOKENS,
     });
     this.store.transition(id, "running", { patch: { sessionId } });
+    this.armDeadline(id, attempt.id);
     await this.backend.prompt(sessionId, directory, prompt);
+  }
+
+  /** Stops the task's worker once the attempts together pass contract.maxDurationMin. */
+  private armDeadline(id: string, attemptId: number): void {
+    clearTimeout(this.deadlines.get(id));
+    const task = this.requireTask(id);
+    const limitMs = task.contract.maxDurationMin * 60_000;
+    const usedMs = this.store
+      .listAttempts(id)
+      .reduce((sum, a) => sum + (a.endedAt === null ? 0 : a.endedAt - a.startedAt), 0);
+    const timer = setTimeout(
+      () => {
+        this.deadlines.delete(id);
+        void this.withTask(id, async () => {
+          const t = this.store.getTask(id);
+          if (t?.status !== "running" || this.current.get(id)?.attemptId !== attemptId) return;
+          await this.abort(
+            id,
+            `time limit reached: the attempts took more than contract.maxDurationMin (${task.contract.maxDurationMin} min)`,
+          );
+        });
+      },
+      Math.max(0, limitMs - usedMs),
+    );
+    timer.unref?.();
+    this.deadlines.set(id, timer);
+  }
+
+  /** Stops a running worker and fails the task. */
+  private async abort(id: string, reason: string): Promise<void> {
+    const task = this.requireTask(id);
+    if (isTerminal(task.status)) return;
+    if (task.sessionId && task.worktreePath && ["running", "needs_input"].includes(task.status)) {
+      await this.backend.interrupt(task.sessionId, task.worktreePath).catch(noop);
+    }
+    this.fail(id, reason);
   }
 
   private fail(id: string, reason: string): void {
@@ -430,15 +504,34 @@ export class TaskEngine {
   private recordUsage(id: string, sessionCost: number, sessionTokens: TokenUsage): void {
     const cur = this.current.get(id);
     if (!cur) return;
-    this.store.updateAttempt(cur.attemptId, {
-      costUsd: Math.max(0, sessionCost - cur.costAtStart),
-      tokens: subtractTokens(sessionTokens, cur.tokensAtStart),
-    });
+    const tokens = subtractTokens(sessionTokens, cur.tokensAtStart);
+    let costUsd = Math.max(0, sessionCost - cur.costAtStart);
+    let costEstimated = false;
+    // Subscription plans report no cost; price the tokens so budgets and reports still work.
+    if (costUsd === 0 && hasTokens(tokens)) {
+      const attempt = this.store.listAttempts(id).find((a) => a.id === cur.attemptId);
+      const pricing = attempt ? this.prices.for(attempt.model) : null;
+      if (pricing) {
+        costUsd = priceTokens(tokens, pricing);
+        costEstimated = true;
+      }
+    }
+    this.store.updateAttempt(cur.attemptId, { costUsd, costEstimated, tokens });
     const attempts = this.store.listAttempts(id);
-    this.store.updateTask(id, {
+    const task = this.store.updateTask(id, {
       costUsd: attempts.reduce((sum, a) => sum + a.costUsd, 0),
-      tokens: attempts.reduce((sum, a) => addTokens(sum, a.tokens), ZERO_TOKENS),
+      costEstimated: attempts.some((a) => a.costEstimated),
+      tokens: sumTokens(attempts.map((a) => a.tokens)),
     });
+    const limit = task.contract.maxCostUsd;
+    if (task.costUsd > limit && (task.status === "running" || task.status === "needs_input")) {
+      void this.withTask(id, () =>
+        this.abort(
+          id,
+          `cost limit reached: ${formatUsd(task.costUsd)}${task.costEstimated ? " (estimated)" : ""} spent, contract.maxCostUsd is ${formatUsd(limit)}`,
+        ),
+      );
+    }
   }
 
   private async onQuestion(
@@ -592,14 +685,16 @@ export class TaskEngine {
           this.store.transition(id, "awaiting_review", { reason: `merge failed: ${message}` });
           throw new EngineError(message, err instanceof IntegrationError ? "conflict" : "invalid");
         }
-        await this.worktrees.remove(id, { deleteBranch: strategy !== "keep-branch" });
+        // The merge has landed, so the task is merged even if cleanup fails.
+        const leftover = await this.cleanup(task, { deleteBranch: strategy !== "keep-branch" });
+        const landed =
+          strategy === "keep-branch"
+            ? `kept on branch ${task.branch}`
+            : `${strategy} into ${task.baseBranch} as ${merge.commit?.slice(0, 12)}`;
         this.store.transition(id, "merged", {
-          reason:
-            strategy === "keep-branch"
-              ? `kept on branch ${task.branch}`
-              : `${strategy} into ${task.baseBranch} as ${merge.commit?.slice(0, 12)}`,
+          reason: leftover ? `${landed}; ${leftover}` : landed,
           patch: {
-            worktreePath: null,
+            worktreePath: leftover ? task.worktreePath : null,
             result: { ...task.result, merge },
           },
         });
@@ -614,12 +709,28 @@ export class TaskEngine {
         }
       } else {
         this.store.transition(id, "rejected", { reason: input.reason ?? "rejected in review" });
-        await this.worktrees.remove(id, { deleteBranch: true });
-        this.store.updateTask(id, { worktreePath: null });
+        const leftover = await this.cleanup(task, { deleteBranch: true });
+        if (!leftover) this.store.updateTask(id, { worktreePath: null });
         this.schedule();
       }
       return this.view(id);
     });
+  }
+
+  /**
+   * Removes a task's worktree (and branch). Returns null when done, or a note for the task
+   * when the folder could not be removed; that never undoes the step that led here.
+   */
+  private async cleanup(task: Task, opts: { deleteBranch: boolean }): Promise<string | null> {
+    if (task.worktreePath) await this.backend.releaseDirectory(task.worktreePath);
+    try {
+      await this.worktrees.remove(task.id, opts);
+      return null;
+    } catch (err) {
+      const error = (err as Error).message;
+      this.store.addEvent(task.id, "worktree.cleanup_failed", { path: task.worktreePath, error });
+      return `the worktree at ${task.worktreePath} could not be removed and can be deleted by hand`;
+    }
   }
 
   cancel(id: string, reason = "cancelled"): Promise<TaskView> {
@@ -638,8 +749,8 @@ export class TaskEngine {
       this.store.transition(id, "cancelled", { reason });
       if (task.worktreePath) {
         // The branch is kept so the work can still be inspected or picked up by hand.
-        await this.worktrees.remove(id, { deleteBranch: false }).catch(noop);
-        this.store.updateTask(id, { worktreePath: null });
+        const leftover = await this.cleanup(task, { deleteBranch: false });
+        if (!leftover) this.store.updateTask(id, { worktreePath: null });
       }
       this.cancelling.delete(id);
       this.schedule();

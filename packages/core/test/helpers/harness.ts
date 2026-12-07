@@ -27,6 +27,7 @@ export interface Harness {
   backend: HttpBackend;
   store: Store;
   engine: TaskEngine;
+  worktrees: WorktreeManager;
   config: Config;
   stateDir: string;
   worktreeDir: string;
@@ -81,6 +82,7 @@ export async function createHarness(config: ConfigInput = {}): Promise<Harness> 
     backend,
     store,
     engine,
+    worktrees,
     config: cfg,
     stateDir,
     worktreeDir,

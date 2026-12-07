@@ -33,7 +33,7 @@ function errorResponse(err: unknown): Response {
     return json({ error: { code: err.code, message: err.message } }, err.status);
   }
   if (err instanceof EngineError) {
-    const status = { invalid: 400, not_found: 404, conflict: 409 }[err.code];
+    const status = { invalid: 400, not_found: 404, conflict: 409, budget: 409 }[err.code];
     return json({ error: { code: err.code, message: err.message } }, status);
   }
   console.error("fanout daemon: request failed:", err);

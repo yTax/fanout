@@ -1,3 +1,4 @@
+import { formatUsd } from "@fanout/core";
 import type { DaemonClient } from "@fanout/daemon";
 import { DaemonRequestError } from "@fanout/daemon";
 import { DispatchInput, type TaskResultView, type TaskView } from "@fanout/shared";
@@ -33,6 +34,10 @@ const ProjectArg = z
     "Path inside the git repo to work on. Defaults to the directory the fanout MCP server runs in.",
   );
 
+function costLabel(t: Pick<TaskView, "costUsd" | "costEstimated">): string {
+  return `${formatUsd(t.costUsd)}${t.costEstimated ? " (estimated)" : ""}`;
+}
+
 function text(value: unknown): CallToolResult {
   return {
     content: [
@@ -52,7 +57,7 @@ function compact(t: TaskView) {
     ...(t.dependsOn.length ? { dependsOn: t.dependsOn } : {}),
     ...(t.pendingQuestion ? { question: t.pendingQuestion } : {}),
     attempts: t.attempts,
-    costUsd: Number(t.costUsd.toFixed(4)),
+    cost: costLabel(t),
   };
 }
 
@@ -60,7 +65,7 @@ export function formatResult(r: TaskResultView): string {
   const lines = [`Task ${r.task.id}: ${r.task.title}`, `Status: ${r.task.status}`];
   if (r.task.statusReason) lines.push(`Reason: ${r.task.statusReason}`);
   lines.push(
-    `Branch: ${r.task.branch ?? "(none)"}  Attempts: ${r.task.attempts}  Cost: $${r.task.costUsd.toFixed(4)}`,
+    `Branch: ${r.task.branch ?? "(none)"}  Attempts: ${r.task.attempts}  Cost: ${costLabel(r.task)}`,
   );
   if (r.merge) lines.push(`Merged: ${r.merge.strategy} ${r.merge.commit ?? ""}`.trimEnd());
   if (r.verification) {

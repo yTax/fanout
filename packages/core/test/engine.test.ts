@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { resolveContract } from "@fanout/shared";
 import { EngineError } from "../src/engine.ts";
 import { branchExists, git } from "../src/git.ts";
+import { integrate } from "../src/merge.ts";
 import { parseModelRef } from "../src/opencode/types.ts";
 import { scripts } from "./fake-opencode.ts";
 import { BUN, createHarness, type Harness, requireFile } from "./helpers/harness.ts";
@@ -409,5 +410,143 @@ describe("restart", () => {
       "the worker stopped with the previous daemon",
     );
     expect(h.store.listAttempts(task.id).map((a) => a.outcome)).toEqual(["interrupted"]);
+  });
+});
+
+describe("cost", () => {
+  const noCost: Parameters<typeof h.fake.enqueue>[0] = (ctx) => {
+    ctx.writeFile("done.txt", "done\n");
+    // Subscription plans report tokens but no cost.
+    ctx.usage(0, 1_000_000, 100_000);
+    ctx.reply("DONE");
+  };
+
+  test("prices tokens from the catalog when OpenCode reports no cost", async () => {
+    h = await createHarness();
+    h.fake.enqueue(noCost);
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "awaiting_review");
+    // deepseek-v4.1-flash in the fake catalog: $0.15 in, $0.60 out per million tokens.
+    const task = h.store.requireTask(view.id);
+    expect(task.costUsd).toBeCloseTo(0.15 + 0.06);
+    expect(task.costEstimated).toBe(true);
+    expect(h.engine.view(view.id).costEstimated).toBe(true);
+  });
+
+  test("a price in the config wins over the catalog", async () => {
+    h = await createHarness({
+      workers: {
+        models: {
+          deepseek: {
+            model: "opencode-go/deepseek-v4.1-flash",
+            inputPerMTok: 0.5,
+            outputPerMTok: 1,
+          },
+          glm: { model: "opencode-go/glm-5.4" },
+        },
+      },
+    });
+    h.fake.enqueue(noCost);
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "awaiting_review");
+    expect(h.store.requireTask(view.id).costUsd).toBeCloseTo(0.5 + 0.1);
+  });
+
+  test("reported costs are used as they are", async () => {
+    h = await createHarness();
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "awaiting_review");
+    expect(h.store.requireTask(view.id)).toMatchObject({ costEstimated: false });
+    expect(h.store.requireTask(view.id).costUsd).toBeCloseTo(0.002);
+  });
+
+  test("a task that passes its cost limit is stopped and fails", async () => {
+    h = await createHarness({ contract: { maxCostUsd: 0.01 } });
+    h.fake.enqueue(async (ctx) => {
+      ctx.usage(0.02, 100, 10);
+      await ctx.hang();
+    });
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "failed");
+    const task = h.store.requireTask(view.id);
+    expect(task.statusReason).toBe(
+      "cost limit reached: $0.0200 spent, contract.maxCostUsd is $0.0100",
+    );
+    const session = h.fake.sessions.get(task.sessionId!)!;
+    expect(session.outcome).toBe("interrupted");
+    expect(h.store.listAttempts(view.id).map((a) => a.outcome)).toEqual(["failed"]);
+  });
+
+  test("a task that runs past its time limit is stopped and fails", async () => {
+    h = await createHarness({ contract: { maxDurationMin: 0.005 } });
+    h.fake.enqueue(scripts.hang());
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "failed");
+    expect(h.store.requireTask(view.id).statusReason).toContain("time limit reached");
+  });
+
+  test("dispatch is refused once the session budget is spent", async () => {
+    h = await createHarness({ budget: { sessionMaxUsd: 0.001 } });
+    const first = await h.engine.dispatch(brief);
+    await h.waitForStatus(first.id, "awaiting_review");
+    expect(h.engine.sessionSpend()).toBeCloseTo(0.002);
+    const err = await h.engine.dispatch(brief).catch((e) => e);
+    expect(err).toBeInstanceOf(EngineError);
+    expect(err.code).toBe("budget");
+    expect(err.message).toContain("session budget reached: $0.0020 spent");
+  });
+});
+
+describe("cleanup", () => {
+  test("the worker's directory is released before the worktree is removed", async () => {
+    h = await createHarness();
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "awaiting_review");
+    const path = h.store.requireTask(view.id).worktreePath!;
+    await h.engine.review(view.id, { action: "approve" });
+    expect(h.fake.disposedLocations.map((p) => p.toLowerCase())).toContain(path.toLowerCase());
+  });
+
+  test("a worktree that cannot be removed does not undo the merge", async () => {
+    h = await createHarness();
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "awaiting_review");
+    const path = h.store.requireTask(view.id).worktreePath!;
+    h.worktrees.remove = async () => {
+      throw new Error("Directory not empty");
+    };
+    const merged = await h.engine.review(view.id, { action: "approve" });
+    expect(merged.status).toBe("merged");
+    expect(merged.statusReason).toContain("could not be removed");
+    expect(merged.worktreePath).toBe(path);
+    expect(await git(h.repo.root, ["show", "main:done.txt"])).toBe("done\n");
+    const ev = h.store
+      .events({ taskId: view.id })
+      .find((e) => e.type === "worktree.cleanup_failed");
+    expect(ev?.payload.error).toBe("Directory not empty");
+  });
+
+  test("an approved task whose merge landed before a restart becomes merged", async () => {
+    h = await createHarness();
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "awaiting_review");
+    await h.engine.stop();
+    const task = h.store.requireTask(view.id);
+    await integrate({
+      repoRoot: h.repo.root,
+      baseBranch: "main",
+      taskBranch: task.branch!,
+      strategy: "squash",
+      message: "feat: done",
+    });
+    h.store.transition(view.id, "approved");
+
+    await h.restart();
+    expect(h.store.requireTask(view.id)).toMatchObject({
+      status: "merged",
+      statusReason: "merged into main before the daemon stopped",
+      worktreePath: null,
+    });
+    expect(await branchExists(h.repo.root, task.branch!)).toBe(false);
   });
 });

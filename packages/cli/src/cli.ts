@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { canonicalPath, repoRoot } from "@fanout/core";
+import { canonicalPath, formatUsd, repoRoot } from "@fanout/core";
 import {
   AlreadyRunningError,
   connectDaemon,
@@ -66,7 +66,7 @@ export function formatTasks(tasks: TaskView[], now = Date.now()): string[] {
     t.id,
     t.status,
     t.model,
-    `$${t.costUsd.toFixed(3)}`,
+    `${formatUsd(t.costUsd)}${t.costEstimated ? " est." : ""}`,
     age(now - t.updatedAt),
     t.title,
   ]);
