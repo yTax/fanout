@@ -259,6 +259,11 @@ export class OpenCodeClient {
     }
   }
 
+  /** Stops what OpenCode runs for a directory (file watchers, language servers). */
+  async disposeLocation(directory: string): Promise<void> {
+    await this.request("DELETE", "/api/debug/location", null, { directory });
+  }
+
   async prompt(sessionId: string, directory: string, text: string): Promise<void> {
     await this.request("POST", `/api/session/${sessionId}/prompt`, null, {
       directory,

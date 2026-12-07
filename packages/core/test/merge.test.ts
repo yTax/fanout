@@ -3,7 +3,13 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { git } from "../src/git.ts";
-import { commitWorktree, defaultCommitMessage, IntegrationError, integrate } from "../src/merge.ts";
+import {
+  alreadyIntegrated,
+  commitWorktree,
+  defaultCommitMessage,
+  IntegrationError,
+  integrate,
+} from "../src/merge.ts";
 import { WorktreeManager } from "../src/worktrees.ts";
 import { createTestRepo, type TestRepo } from "./helpers/repo.ts";
 
@@ -183,4 +189,22 @@ test("default commit messages use a conventional prefix from the task kind", () 
   expect(defaultCommitMessage("feature", "Add a --json flag.")).toBe("feat: add a --json flag");
   expect(defaultCommitMessage("bugfix", "handle empty input")).toBe("fix: handle empty input");
   expect(defaultCommitMessage("tests", "fix: already prefixed")).toBe("fix: already prefixed");
+});
+
+describe("alreadyIntegrated", () => {
+  test("is false until the branch's changes are on the base, then true", async () => {
+    const wt = await taskWithChange("t9", "nine.txt", "9\n");
+    expect(await alreadyIntegrated(repo.root, "main", wt.branch)).toBe(false);
+    repo.write("other.txt", "unrelated\n");
+    await repo.commit("unrelated change on main");
+    expect(await alreadyIntegrated(repo.root, "main", wt.branch)).toBe(false);
+    await integrate({
+      repoRoot: repo.root,
+      baseBranch: "main",
+      taskBranch: wt.branch,
+      strategy: "squash",
+      message: "feat: nine",
+    });
+    expect(await alreadyIntegrated(repo.root, "main", wt.branch)).toBe(true);
+  });
 });

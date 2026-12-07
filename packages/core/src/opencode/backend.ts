@@ -184,6 +184,10 @@ export class HttpBackend implements WorkerBackend {
   deleteSession(sessionId: string, directory: string): Promise<void> {
     return this.api.deleteSession(sessionId, directory);
   }
+  async releaseDirectory(directory: string): Promise<void> {
+    // A debug endpoint in OpenCode 2.4; if it moves, removal falls back to retrying.
+    await this.api.disposeLocation(directory).catch(() => {});
+  }
   prompt(sessionId: string, directory: string, text: string): Promise<void> {
     return this.api.prompt(sessionId, directory, text);
   }

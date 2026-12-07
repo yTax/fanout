@@ -147,6 +147,8 @@ export class CliBackend implements WorkerBackend {
     return s ? { ...s.info } : null;
   }
 
+  async releaseDirectory(): Promise<void> {}
+
   async deleteSession(sessionId: string): Promise<void> {
     const s = this.sessions.get(sessionId);
     if (s?.proc) await killTree(s.proc);

@@ -83,6 +83,29 @@ export interface IntegrateResult {
 }
 
 /**
+ * True when merging the task branch into the base would change nothing, which means its
+ * changes are already there (for example, squash-merged before the daemon stopped).
+ */
+export async function alreadyIntegrated(
+  repoRoot: string,
+  baseBranch: string,
+  taskBranch: string,
+): Promise<boolean> {
+  const baseTip = await revParse(repoRoot, `refs/heads/${baseBranch}`);
+  const taskTip = await revParse(repoRoot, `refs/heads/${taskBranch}`);
+  const mt = await gitRaw(repoRoot, [
+    "merge-tree",
+    "--write-tree",
+    "--no-messages",
+    baseTip,
+    taskTip,
+  ]);
+  if (mt.code !== 0) return false;
+  const merged = mt.stdout.trim().split("\n")[0];
+  return merged === (await git(repoRoot, ["rev-parse", `${baseTip}^{tree}`])).trim();
+}
+
+/**
  * Lands a task branch on its base branch without touching any working tree except, when the
  * base is checked out, a fast-forward that git itself refuses if it would overwrite local
  * changes.

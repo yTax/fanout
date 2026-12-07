@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import type { ChangedFile } from "@fanout/shared";
@@ -107,8 +107,15 @@ export class WorktreeManager {
 
   async remove(taskId: string, opts: { deleteBranch: boolean }): Promise<void> {
     const path = this.pathFor(taskId);
-    if (await this.isRegistered(path)) {
-      await git(this.repoRoot, ["worktree", "remove", "--force", path]);
+    // On Windows a file another process still has open (a language server, an indexer, a virus
+    // scanner looking at a fresh node_modules) blocks deletion for a moment, so retry.
+    for (let i = 0; i < 4 && (await this.isRegistered(path)); i++) {
+      const r = await gitRaw(this.repoRoot, ["worktree", "remove", "--force", path]);
+      if (r.code === 0) break;
+      await Bun.sleep(250 * (i + 1));
+    }
+    if (existsSync(path)) {
+      rmSync(path, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
     }
     await git(this.repoRoot, ["worktree", "prune"]);
     if (opts.deleteBranch && (await branchExists(this.repoRoot, this.branchFor(taskId)))) {

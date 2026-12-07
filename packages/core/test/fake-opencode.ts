@@ -94,6 +94,8 @@ export interface FakeOpenCodeOptions {
 
 export class FakeOpenCode {
   readonly sessions = new Map<string, FakeSession>();
+  /** Directories released through DELETE /api/debug/location, in order. */
+  readonly disposedLocations: string[] = [];
   readonly requests: { method: string; path: string; body: unknown }[] = [];
   private queue: Script[] = [];
   defaultScript: Script = scripts.succeed();
@@ -212,6 +214,10 @@ export class FakeOpenCode {
     if (path === "/api/info")
       return this.json({ version: this.opts.version ?? "2.4.2", pid: process.pid });
     if (path === "/api/event") return this.eventStream();
+    if (path === "/api/debug/location" && req.method === "DELETE") {
+      this.disposedLocations.push(url.searchParams.get("location[directory]") ?? "");
+      return new Response(null, { status: 204 });
+    }
     if (path === "/api/model") {
       const models = this.opts.models ?? [
         {

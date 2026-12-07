@@ -120,6 +120,11 @@ export interface WorkerBackend {
   createSession(opts: CreateSessionOptions): Promise<SessionInfo>;
   getSession(sessionId: string, directory: string): Promise<SessionInfo | null>;
   deleteSession(sessionId: string, directory: string): Promise<void>;
+  /**
+   * Best effort: asks OpenCode to stop what it runs in a directory, so the directory can be
+   * deleted on Windows. Never throws.
+   */
+  releaseDirectory(directory: string): Promise<void>;
   prompt(sessionId: string, directory: string, text: string): Promise<void>;
   interrupt(sessionId: string, directory: string): Promise<void>;
   switchAgent(sessionId: string, directory: string, agent: string): Promise<void>;
