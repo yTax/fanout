@@ -3,6 +3,7 @@ import type {
   ReviewInput,
   TaskResultView,
   TaskView,
+  UsageReport,
   WaitInput,
 } from "@fanout/shared";
 import type { DaemonInfo } from "./state.ts";
@@ -84,6 +85,10 @@ export class DaemonClient {
 
   async get(id: string): Promise<TaskView> {
     return (await this.call<{ task: TaskView }>("GET", `/tasks/${encodeURIComponent(id)}`)).task;
+  }
+
+  async usage(): Promise<UsageReport> {
+    return this.call<UsageReport>("GET", "/usage");
   }
 
   async wait(input: WaitInput): Promise<TaskView[]> {

@@ -486,6 +486,15 @@ export class Store {
     });
   }
 
+  /** Attempts started at or after a point in time, oldest first. */
+  attemptsSince(since: number): Attempt[] {
+    return (
+      this.db
+        .query("SELECT * FROM attempts WHERE started_at >= ? ORDER BY started_at, id")
+        .all(since) as AttemptRow[]
+    ).map(toAttempt);
+  }
+
   listAttempts(taskId: string): Attempt[] {
     return (
       this.db

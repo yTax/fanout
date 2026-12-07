@@ -46,7 +46,7 @@ async function call(name: string, args: Record<string, unknown>) {
   return { isError: Boolean(r.isError), text: content.map((c) => c.text).join("\n") };
 }
 
-test("lists the phase 3 tools with input schemas", async () => {
+test("lists the tools with input schemas", async () => {
   const { tools } = await mcp.listTools();
   expect(tools.map((t) => t.name).sort()).toEqual([
     "cancel_task",
@@ -55,6 +55,7 @@ test("lists the phase 3 tools with input schemas", async () => {
     "review_task",
     "task_result",
     "task_status",
+    "usage_report",
     "wait_tasks",
   ]);
   const dispatch = tools.find((t) => t.name === "dispatch_task")!;
@@ -170,4 +171,15 @@ test("routes calls to the project a task was dispatched in", async () => {
     await otherDaemon.stop(true);
     await other.cleanup();
   }
+});
+
+test("usage_report sums what the workers cost", async () => {
+  const d = await call("dispatch_task", { title: "Add done file", brief: "Create done.txt." });
+  const id = d.text.match(/"id": "([a-z0-9]+)"/)![1]!;
+  await h.waitForStatus(id, "awaiting_review");
+  const r = await call("usage_report", {});
+  expect(r.isError).toBe(false);
+  expect(r.text).toContain("over 1 task, 1 attempt.");
+  expect(r.text).toContain("Session budget: $10.00");
+  expect(r.text).toContain(`- ${id} Add done file (awaiting_review, deepseek, 1 attempt): $0.0020`);
 });

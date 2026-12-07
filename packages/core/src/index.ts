@@ -13,5 +13,6 @@ export * from "./sandbox.ts";
 export * from "./shell.ts";
 export * from "./state.ts";
 export * from "./store.ts";
+export * from "./usage.ts";
 export * from "./verifier.ts";
 export * from "./worktrees.ts";

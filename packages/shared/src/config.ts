@@ -44,7 +44,12 @@ export const Config = z
       })
       .prefault({}),
     orchestratorPricing: z
-      .strictObject({ inputPerMTok: Usd, outputPerMTok: Usd })
+      .strictObject({
+        inputPerMTok: Usd,
+        outputPerMTok: Usd,
+        cacheReadPerMTok: Usd.optional().describe("Defaults to the input price"),
+        cacheWritePerMTok: Usd.optional().describe("Defaults to the input price"),
+      })
       .nullable()
       .default(null)
       .describe("Prices of the orchestrator model, used only for the savings estimate"),

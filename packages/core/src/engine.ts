@@ -12,6 +12,7 @@ import {
   type TaskStatus,
   type TaskView,
   type TokenUsage,
+  type UsageReport,
   type VerificationResult,
   WaitInput,
   ZERO_TOKENS,
@@ -39,6 +40,7 @@ import {
 import { workerPermissions } from "./sandbox.ts";
 import { runShell } from "./shell.ts";
 import type { Store } from "./store.ts";
+import { usageReport } from "./usage.ts";
 import { verify } from "./verifier.ts";
 import type { WorktreeManager } from "./worktrees.ts";
 
@@ -276,6 +278,16 @@ export class TaskEngine {
     const t = this.store.getTask(id);
     if (!t) throw new EngineError(`no task with id ${id}`, "not_found");
     return t;
+  }
+
+  usage(): UsageReport {
+    return usageReport({
+      attempts: this.store.attemptsSince(0),
+      task: (id) => this.store.getTask(id),
+      sessionStartedAt: this.startedAt,
+      budgetUsd: this.config.budget.sessionMaxUsd,
+      orchestratorPricing: this.config.orchestratorPricing,
+    });
   }
 
   list(opts: { active?: boolean } = {}): TaskView[] {

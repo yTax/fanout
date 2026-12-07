@@ -1,4 +1,4 @@
-import { formatUsd } from "@fanout/core";
+import { formatUsageReport, formatUsd } from "@fanout/core";
 import type { DaemonClient } from "@fanout/daemon";
 import { DaemonRequestError } from "@fanout/daemon";
 import { DispatchInput, type TaskResultView, type TaskView } from "@fanout/shared";
@@ -192,6 +192,21 @@ export function createMcpServer(opts: McpOptions): McpServer {
       id
         ? tool(projectFor(id, project), async (c) => text(compact(await c.get(id))))
         : tool(project, async (c) => text((await c.list({ active: activeOnly })).map(compact))),
+  );
+
+  server.registerTool(
+    "usage_report",
+    {
+      title: "Usage report",
+      description:
+        "What the worker models cost: this session (since the daemon started) against its budget, the project total, per model and per task. Includes an estimate of what the orchestrator alone would have cost when orchestratorPricing is configured.",
+      inputSchema: z.object({ project: ProjectArg }),
+      annotations: { readOnlyHint: true },
+    },
+    ({ project }) =>
+      tool(project, async (c) => ({
+        content: [{ type: "text", text: formatUsageReport(await c.usage()) }],
+      })),
   );
 
   server.registerTool(

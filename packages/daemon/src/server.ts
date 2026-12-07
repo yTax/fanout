@@ -141,6 +141,8 @@ export function startDaemonServer(opts: DaemonServerOptions): Server<undefined> 
       }
     }
 
+    if (method === "GET" && path === "/usage") return json(engine.usage());
+
     if (method === "POST" && path === "/wait") {
       return json({ tasks: await engine.wait(await body(req)) });
     }

@@ -76,6 +76,41 @@ export interface TaskView {
   updatedAt: number;
 }
 
+export interface UsageTotals {
+  costUsd: number;
+  /** True when part of costUsd was priced by fanout from the model catalog. */
+  costEstimated: boolean;
+  tokens: TokenUsage;
+  attempts: number;
+  tasks: number;
+  /**
+   * The same tokens priced at orchestratorPricing: a rough estimate of what the orchestrator
+   * would have spent doing the work itself. Null when orchestratorPricing is not configured.
+   */
+  orchestratorEstimateUsd: number | null;
+}
+
+export interface TaskUsage {
+  id: string;
+  title: string;
+  status: TaskStatus;
+  model: string;
+  attempts: number;
+  costUsd: number;
+  costEstimated: boolean;
+}
+
+export interface UsageReport {
+  /** Since this daemon started. */
+  session: UsageTotals & { since: number; budgetUsd: number; remainingUsd: number };
+  /** Everything recorded for this project. */
+  project: UsageTotals;
+  /** Project totals per worker model. */
+  byModel: Array<UsageTotals & { model: string }>;
+  /** Tasks with attempts in this session, most expensive first. */
+  byTask: TaskUsage[];
+}
+
 export interface TaskResultView {
   task: TaskView;
   workerSummary: string | null;

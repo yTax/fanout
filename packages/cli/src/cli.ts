@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { canonicalPath, formatUsd, repoRoot } from "@fanout/core";
+import { canonicalPath, formatUsageReport, formatUsd, repoRoot } from "@fanout/core";
 import {
   AlreadyRunningError,
   connectDaemon,
@@ -34,6 +34,7 @@ Usage: fanout <command> [options]
 
 Commands:
   status            List the tasks of the project's daemon
+  usage             Show what the workers cost, this session and in total
   mcp               Serve the MCP tools over stdio (starts the daemon when needed)
   daemon start      Start the daemon for this project in the background
   daemon stop       Stop it
@@ -210,6 +211,15 @@ export async function run(
         for (const line of formatTasks(await client.list({ active: rest.includes("--active") }))) {
           io.out(line);
         }
+        return 0;
+      }
+      case "usage": {
+        const client = await connectDaemon(await project(ctx));
+        if (!client) {
+          io.out("No fanout daemon is running for this project.");
+          return 0;
+        }
+        io.out(formatUsageReport(await client.usage()));
         return 0;
       }
     }

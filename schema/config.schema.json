@@ -122,6 +122,16 @@
             "outputPerMTok": {
               "type": "number",
               "minimum": 0
+            },
+            "cacheReadPerMTok": {
+              "description": "Defaults to the input price",
+              "type": "number",
+              "minimum": 0
+            },
+            "cacheWritePerMTok": {
+              "description": "Defaults to the input price",
+              "type": "number",
+              "minimum": 0
             }
           },
           "required": [
