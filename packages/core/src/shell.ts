@@ -27,6 +27,7 @@ function killProcessTree(pid: number): void {
       Bun.spawnSync(["taskkill", "/PID", String(pid), "/T", "/F"], {
         stdout: "ignore",
         stderr: "ignore",
+        windowsHide: true,
       });
     } else {
       // The child leads its own process group (detached), so this reaches everything it started.

@@ -31,6 +31,7 @@ export async function gitRaw(
     stdin: opts.stdin === undefined ? "ignore" : new TextEncoder().encode(opts.stdin),
     stdout: "pipe",
     stderr: "pipe",
+    windowsHide: true,
   });
   const [stdout, stderr, code] = await Promise.all([
     new Response(proc.stdout).text(),

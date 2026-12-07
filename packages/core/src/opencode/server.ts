@@ -34,6 +34,7 @@ export async function killTree(proc: Subprocess, graceMs = 3000): Promise<void> 
     Bun.spawnSync(["taskkill", "/PID", String(proc.pid), "/T", "/F"], {
       stdout: "ignore",
       stderr: "ignore",
+      windowsHide: true,
     });
   } else {
     proc.kill("SIGTERM");
@@ -55,6 +56,7 @@ export async function spawnServer(opts: SpawnOptions): Promise<SpawnedServer> {
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
+      windowsHide: true,
     },
   );
 

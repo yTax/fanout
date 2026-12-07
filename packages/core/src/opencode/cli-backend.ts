@@ -60,6 +60,7 @@ export class CliBackend implements WorkerBackend {
       env: { ...process.env, ...this.opts.env },
       stdout: "pipe",
       stderr: "pipe",
+      windowsHide: true,
     });
     const [out, err, code] = await Promise.all([
       new Response(proc.stdout).text(),
@@ -177,6 +178,7 @@ export class CliBackend implements WorkerBackend {
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
+      windowsHide: true,
     });
     s.proc = proc;
     s.info.busy = true;
