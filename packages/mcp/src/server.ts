@@ -91,18 +91,28 @@ export function formatResult(r: TaskResultView): string {
   return lines.join("\n");
 }
 
+/** The request never reached a daemon, so sending it again cannot do anything twice. */
+function connectionRefused(err: unknown): boolean {
+  const code = (err as { code?: string }).code;
+  return code === "ConnectionRefused" || code === "ECONNREFUSED";
+}
+
 async function guard(
   fn: () => Promise<CallToolResult>,
   onConnectionError: () => void,
 ): Promise<CallToolResult> {
-  try {
-    return await fn();
-  } catch (err) {
-    if (!(err instanceof DaemonRequestError)) onConnectionError();
-    return {
-      isError: true,
-      content: [{ type: "text", text: `fanout: ${(err as Error).message}` }],
-    };
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (!(err instanceof DaemonRequestError)) onConnectionError();
+      // The daemon went away (stopped, restarted, crashed): find or start one and try once more.
+      if (attempt === 0 && connectionRefused(err)) continue;
+      return {
+        isError: true,
+        content: [{ type: "text", text: `fanout: ${(err as Error).message}` }],
+      };
+    }
   }
 }
 
@@ -124,8 +134,8 @@ export function createMcpServer(opts: McpOptions): McpServer {
     return client;
   };
   const tool = (project: string | undefined, fn: (c: DaemonClient) => Promise<CallToolResult>) =>
-    // A failure that is not an HTTP error from the daemon usually means it went away; the next
-    // call finds or starts a new one.
+    // A failure that is not an HTTP error from the daemon usually means it went away; forgetting
+    // the client makes the next try find or start a new one.
     guard(
       async () => fn(await daemon(project)),
       () => clients.delete(keyOf(project)),

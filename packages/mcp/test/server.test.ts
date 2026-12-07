@@ -104,22 +104,26 @@ test("wait reports a timeout in words", async () => {
   await call("cancel_task", { id });
 });
 
-test("reconnects after the daemon goes away", async () => {
+test("a replaced daemon is picked up within the same call", async () => {
   await call("task_status", {});
-  const port = daemon.port;
   await daemon.stop(true);
-  const down = await call("task_status", {});
-  expect(down.isError).toBe(true);
   daemon = startDaemonServer({
     engine: h.engine,
     store: h.store,
     token: "tok",
-    port,
     health: () => ({ ok: true }),
     onShutdown: () => {},
   });
-  const up = await call("task_status", {});
-  expect(up.isError).toBe(false);
+  const r = await call("task_status", {});
+  expect(r.isError).toBe(false);
+  expect(connects).toBe(2);
+});
+
+test("retries once, then reports that no daemon can be reached", async () => {
+  await call("task_status", {});
+  await daemon.stop(true);
+  const r = await call("task_status", {});
+  expect(r.isError).toBe(true);
   expect(connects).toBe(2);
 });
 
