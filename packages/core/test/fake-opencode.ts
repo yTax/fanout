@@ -230,7 +230,20 @@ export class FakeOpenCode {
           providerID: m.providerID,
           name: m.name ?? m.id,
           enabled: true,
-          cost: [{ input: m.input ?? 0, output: m.output ?? 0, cache: { read: 0, write: 0 } }],
+          cost: [
+            // A long-context tier listed first, as OpenCode may; clients must pick the base entry.
+            {
+              tier: { type: "context", size: 200_000 },
+              input: (m.input ?? 0) * 2,
+              output: (m.output ?? 0) * 2,
+              cache: { read: 0, write: 0 },
+            },
+            {
+              input: m.input ?? 0,
+              output: m.output ?? 0,
+              cache: { read: (m.input ?? 0) / 10, write: m.input ?? 0 },
+            },
+          ],
         })),
       });
     }

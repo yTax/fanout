@@ -92,7 +92,15 @@ export class CliBackend implements WorkerBackend {
       .split(/\r?\n/)
       .map((l) => l.trim())
       .filter((l) => /^[^/\s]+\/\S+$/.test(l))
-      .map((ref) => ({ ref, name: ref, enabled: true, inputPerMTok: null, outputPerMTok: null }));
+      .map((ref) => ({
+        ref,
+        name: ref,
+        enabled: true,
+        inputPerMTok: null,
+        outputPerMTok: null,
+        cacheReadPerMTok: null,
+        cacheWritePerMTok: null,
+      }));
   }
 
   subscribe(listener: (event: WorkerEvent) => void): () => void {

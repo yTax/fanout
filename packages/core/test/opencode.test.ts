@@ -169,6 +169,8 @@ describe("HttpBackend against the fake server", () => {
       enabled: true,
       inputPerMTok: 0.15,
       outputPerMTok: 0.6,
+      cacheReadPerMTok: 0.015,
+      cacheWritePerMTok: 0.15,
     });
   });
 

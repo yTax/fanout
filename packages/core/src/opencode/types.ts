@@ -21,6 +21,8 @@ export interface ModelInfo {
   /** USD per million tokens, when OpenCode knows the price. */
   inputPerMTok: number | null;
   outputPerMTok: number | null;
+  cacheReadPerMTok: number | null;
+  cacheWritePerMTok: number | null;
 }
 
 export interface PermissionRule {

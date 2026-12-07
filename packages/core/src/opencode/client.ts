@@ -41,7 +41,16 @@ const ModelSchema = z.looseObject({
   providerID: z.string(),
   name: z.string().default(""),
   enabled: z.boolean().default(true),
-  cost: z.array(z.looseObject({ input: z.number(), output: z.number() })).default([]),
+  cost: z
+    .array(
+      z.looseObject({
+        input: z.number(),
+        output: z.number(),
+        cache: z.looseObject({ read: z.number(), write: z.number() }).optional(),
+        tier: z.unknown().optional(),
+      }),
+    )
+    .default([]),
 });
 
 const FormField = z.looseObject({
@@ -200,13 +209,19 @@ export class OpenCodeClient {
 
   async listModels(): Promise<ModelInfo[]> {
     const r = await this.request("GET", "/api/model", data(z.array(ModelSchema)));
-    return r.data.map((m) => ({
-      ref: `${m.providerID}/${m.id}`,
-      name: m.name,
-      enabled: m.enabled,
-      inputPerMTok: m.cost[0]?.input ?? null,
-      outputPerMTok: m.cost[0]?.output ?? null,
-    }));
+    return r.data.map((m) => {
+      // Entries with a tier apply above a context size; the untiered one is the base price.
+      const cost = m.cost.find((c) => c.tier === undefined) ?? m.cost[0];
+      return {
+        ref: `${m.providerID}/${m.id}`,
+        name: m.name,
+        enabled: m.enabled,
+        inputPerMTok: cost?.input ?? null,
+        outputPerMTok: cost?.output ?? null,
+        cacheReadPerMTok: cost?.cache?.read ?? null,
+        cacheWritePerMTok: cost?.cache?.write ?? null,
+      };
+    });
   }
 
   async createSession(opts: CreateSessionOptions): Promise<SessionInfo> {
