@@ -86,6 +86,8 @@ export interface Task {
   handoffPath: string | null;
   result: Record<string, unknown> | null;
   costUsd: number;
+  /** True when some of costUsd was priced by fanout because OpenCode reported none. */
+  costEstimated: boolean;
   tokens: TokenUsage;
   createdAt: number;
   updatedAt: number;
@@ -109,6 +111,8 @@ export interface Attempt {
   sessionId: string | null;
   outcome: AttemptOutcome;
   costUsd: number;
+  /** True when some of costUsd was priced by fanout because OpenCode reported none. */
+  costEstimated: boolean;
   tokens: TokenUsage;
   verification: Record<string, unknown> | null;
   startedAt: number;

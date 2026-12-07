@@ -69,6 +69,8 @@ export interface TaskView {
   pendingQuestion: PendingQuestion | null;
   attempts: number;
   costUsd: number;
+  /** True when part of costUsd was priced by fanout because OpenCode reported no cost. */
+  costEstimated: boolean;
   tokens: TokenUsage;
   createdAt: number;
   updatedAt: number;

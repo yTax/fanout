@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -35,7 +36,37 @@ afterEach(() => {
 
 describe("Store", () => {
   test("migrates a fresh database", () => {
-    expect(store.schemaVersion).toBe(1);
+    expect(store.schemaVersion).toBe(2);
+  });
+
+  test("upgrades a version 1 database and keeps its tasks", () => {
+    const t = store.createTask(input);
+    const a = store.startAttempt(t.id, "deepseek");
+    store.updateAttempt(a.id, { costUsd: 0.5 });
+    store.close();
+    // Turn the file back into what the first release wrote.
+    const raw = new Database(join(dir, "state.db"));
+    raw.exec("ALTER TABLE tasks DROP COLUMN cost_estimated");
+    raw.exec("ALTER TABLE attempts DROP COLUMN cost_estimated");
+    raw.exec("PRAGMA user_version = 1");
+    raw.close();
+
+    store = Store.open(join(dir, "state.db"), { now: () => clock++ });
+    expect(store.schemaVersion).toBe(2);
+    expect(store.requireTask(t.id)).toMatchObject({ title: input.title, costEstimated: false });
+    expect(store.listAttempts(t.id)[0]).toMatchObject({ costUsd: 0.5, costEstimated: false });
+  });
+
+  test("spendSince adds up attempts started from a point in time", () => {
+    const t = store.createTask(input);
+    const first = store.startAttempt(t.id, "deepseek");
+    store.updateAttempt(first.id, { costUsd: 0.25 });
+    const since = clock;
+    const second = store.startAttempt(t.id, "deepseek");
+    store.updateAttempt(second.id, { costUsd: 0.5, costEstimated: true });
+    expect(store.spendSince(0)).toBeCloseTo(0.75);
+    expect(store.spendSince(since)).toBeCloseTo(0.5);
+    expect(store.listAttempts(t.id)[1]?.costEstimated).toBe(true);
   });
 
   test("creates and reads back a task", () => {

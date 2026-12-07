@@ -27,6 +27,7 @@ const task: Task = {
   handoffPath: null,
   result: null,
   costUsd: 0,
+  costEstimated: false,
   tokens: ZERO_TOKENS,
   createdAt: 0,
   updatedAt: 0,

@@ -68,6 +68,10 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX events_task ON events(task_id, seq);
   `,
+  `
+  ALTER TABLE tasks ADD COLUMN cost_estimated INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE attempts ADD COLUMN cost_estimated INTEGER NOT NULL DEFAULT 0;
+  `,
 ];
 
 export interface NewTask {
@@ -94,6 +98,7 @@ export type TaskPatch = Partial<
     | "handoffPath"
     | "result"
     | "costUsd"
+    | "costEstimated"
     | "tokens"
     | "baseBranch"
   >
@@ -108,6 +113,7 @@ const PATCH_COLUMNS: Record<keyof TaskPatch, { column: string; json: boolean }> 
   handoffPath: { column: "handoff_path", json: false },
   result: { column: "result", json: true },
   costUsd: { column: "cost_usd", json: false },
+  costEstimated: { column: "cost_estimated", json: false },
   tokens: { column: "tokens", json: true },
   baseBranch: { column: "base_branch", json: false },
 };
@@ -133,6 +139,7 @@ interface TaskRow {
   handoff_path: string | null;
   result: string | null;
   cost_usd: number;
+  cost_estimated: number;
   tokens: string;
   created_at: number;
   updated_at: number;
@@ -146,6 +153,7 @@ interface AttemptRow {
   session_id: string | null;
   outcome: string;
   cost_usd: number;
+  cost_estimated: number;
   tokens: string;
   verification: string | null;
   started_at: number;
@@ -186,6 +194,7 @@ function toTask(r: TaskRow): Task {
     handoffPath: r.handoff_path,
     result: parseJson<Record<string, unknown>>(r.result),
     costUsd: r.cost_usd,
+    costEstimated: r.cost_estimated === 1,
     tokens: JSON.parse(r.tokens),
     createdAt: r.created_at,
     updatedAt: r.updated_at,
@@ -201,6 +210,7 @@ function toAttempt(r: AttemptRow): Attempt {
     sessionId: r.session_id,
     outcome: r.outcome as AttemptOutcome,
     costUsd: r.cost_usd,
+    costEstimated: r.cost_estimated === 1,
     tokens: JSON.parse(r.tokens),
     verification: parseJson<Record<string, unknown>>(r.verification),
     startedAt: r.started_at,
@@ -386,7 +396,11 @@ export class Store {
       if (!spec) throw new Error(`not a patchable task field: ${key}`);
       sets.push(`${spec.column} = ?`);
       values.push(
-        spec.json && value !== null ? JSON.stringify(value) : (value as string | number | null),
+        spec.json && value !== null
+          ? JSON.stringify(value)
+          : typeof value === "boolean"
+            ? Number(value)
+            : (value as string | number | null),
       );
     }
     if (!sets.length) return;
@@ -394,6 +408,14 @@ export class Store {
     values.push(this.now(), id);
     const res = this.db.query(`UPDATE tasks SET ${sets.join(", ")} WHERE id = ?`).run(...values);
     if (res.changes === 0) throw new NotFoundError(`no task with id ${id}`);
+  }
+
+  /** Total cost of attempts started at or after `since` (ms since epoch). */
+  spendSince(since: number): number {
+    const r = this.db
+      .query("SELECT COALESCE(SUM(cost_usd), 0) AS total FROM attempts WHERE started_at >= ?")
+      .get(since) as { total: number };
+    return r.total;
   }
 
   startAttempt(taskId: string, model: string, sessionId: string | null = null): Attempt {
@@ -414,19 +436,21 @@ export class Store {
 
   updateAttempt(
     id: number,
-    patch: { sessionId?: string; costUsd?: number; tokens?: TokenUsage },
+    patch: { sessionId?: string; costUsd?: number; costEstimated?: boolean; tokens?: TokenUsage },
   ): Attempt {
     const row = this.db
       .query(
         `UPDATE attempts SET
            session_id = COALESCE(?, session_id),
            cost_usd = COALESCE(?, cost_usd),
+           cost_estimated = COALESCE(?, cost_estimated),
            tokens = COALESCE(?, tokens)
          WHERE id = ? RETURNING *`,
       )
       .get(
         patch.sessionId ?? null,
         patch.costUsd ?? null,
+        patch.costEstimated === undefined ? null : patch.costEstimated ? 1 : 0,
         patch.tokens ? JSON.stringify(patch.tokens) : null,
         id,
       ) as AttemptRow | null;
