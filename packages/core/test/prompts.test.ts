@@ -4,7 +4,11 @@ import {
   type AttemptFailure,
   describeFailure,
   fill,
+  parseQuestionMarker,
   renderEscalation,
+  renderPlanApproved,
+  renderPlanBrief,
+  renderPlanRevision,
   renderRetry,
   renderRevision,
   renderWorkerBrief,
@@ -114,9 +118,63 @@ test("retry prompt carries the failures and forbids weakening the checks", () =>
 });
 
 test("escalation prompt repeats the brief and shows the earlier work", () => {
-  const text = renderEscalation(task, "/wt/t1", failedChecks, "+added line\n");
+  const text = renderEscalation(renderWorkerBrief(task, "/wt/t1"), failedChecks, "+added line\n");
   expect(text).toContain("# Task: Add a --json flag");
   expect(text).toContain("## Earlier attempts");
   expect(text).toContain("```diff\n+added line\n```");
-  expect(renderEscalation(task, "/wt/t1", failedChecks, "")).toContain("No changes were made.");
+  expect(renderEscalation(renderWorkerBrief(task, "/wt/t1"), failedChecks, "")).toContain(
+    "No changes were made.",
+  );
+});
+
+test("without a question tool the brief asks for a question block", () => {
+  const brief = renderWorkerBrief({ ...task, interactionMode: "ask_when_unsure" }, "/wt", {
+    nativeQuestions: false,
+  });
+  expect(brief).toContain("<<QUESTION>>");
+  expect(brief).not.toContain("question tool");
+  expect(renderWorkerBrief(task, "/wt", { nativeQuestions: false })).toContain(
+    "Do not ask questions",
+  );
+});
+
+test("plan brief asks for a plan and no changes", () => {
+  const text = renderPlanBrief({ ...task, interactionMode: "plan_first" }, "/wt");
+  expect(text).toContain("# Task: Add a --json flag");
+  expect(text).toContain("## First, a plan\n\nDo not change any files yet.");
+});
+
+test("plan approval carries edits when there are any", () => {
+  expect(renderPlanApproved()).toStartWith("Your plan is approved.\n\nBuild it now");
+  expect(renderPlanApproved("  Skip the docs.  ")).toStartWith(
+    "Your plan is approved. Make these changes to it first:\n\nSkip the docs.\n\nBuild it now",
+  );
+  expect(renderPlanRevision("Use the existing parser.")).toContain("Use the existing parser.");
+});
+
+test("parses the last question block of a reply", () => {
+  const reply = `I looked at the parser.
+
+<<QUESTION>>
+question: Should --json include finished tasks?
+options: [yes, no]
+context: The table hides them by default.
+The API returns all of them.
+<<END>>`;
+  expect(parseQuestionMarker(reply)).toEqual({
+    question: "Should --json include finished tasks?",
+    options: ["yes", "no"],
+    context: "The table hides them by default.\nThe API returns all of them.",
+  });
+  expect(
+    parseQuestionMarker("<<QUESTION>>\nquestion: Which one?\noptions: a, b | c\n<<END>>"),
+  ).toEqual({
+    question: "Which one?",
+    options: ["a, b", "c"],
+  });
+  expect(parseQuestionMarker("<<QUESTION>>\nIs this fine?\n<<END>>")).toEqual({
+    question: "Is this fine?",
+  });
+  expect(parseQuestionMarker("No questions. Done.")).toBeNull();
+  expect(parseQuestionMarker("<<QUESTION>>\n<<END>>")).toBeNull();
 });
