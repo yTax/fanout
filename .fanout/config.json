@@ -1,0 +1,13 @@
+{
+  "$schema": "../schema/config.schema.json",
+  "contract": {
+    "commands": {
+      "typecheck": "bun run typecheck",
+      "lint": "bun run lint",
+      "test": "bun test"
+    }
+  },
+  "worktrees": {
+    "setup": ["bun install --frozen-lockfile"]
+  }
+}
