@@ -5,7 +5,8 @@ const ABORTS = ["cancelled", "interrupted", "failed"] as const satisfies TaskSta
 export const TRANSITIONS: Readonly<Record<TaskStatus, readonly TaskStatus[]>> = {
   queued: ["preparing", "cancelled", "failed"],
   preparing: ["running", ...ABORTS],
-  running: ["needs_input", "verifying", ...ABORTS],
+  // A failed model call is retried or escalated like a failed check.
+  running: ["needs_input", "verifying", "retrying", "escalating", ...ABORTS],
   needs_input: ["running", ...ABORTS],
   verifying: ["awaiting_review", "retrying", "escalating", ...ABORTS],
   retrying: ["running", ...ABORTS],

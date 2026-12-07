@@ -15,6 +15,8 @@ afterEach(async () => {
 });
 
 const brief = { title: "Add done file", brief: "Create done.txt containing done." };
+const NO_RETRIES = { maxRetriesPerModel: 0, ladder: ["deepseek"] };
+const wrongFile = scripts.succeed("other.txt", "not what was asked\n");
 
 describe("task lifecycle", () => {
   test("dispatch, verify, approve and squash-merge", async () => {
@@ -67,7 +69,10 @@ describe("task lifecycle", () => {
   });
 
   test("checks run by fanout, not by the worker, decide the outcome", async () => {
-    h = await createHarness({ contract: { commands: { test: requireFile("other.txt") } } });
+    h = await createHarness({
+      contract: { commands: { test: requireFile("other.txt") } },
+      escalation: NO_RETRIES,
+    });
     const view = await h.engine.dispatch(brief);
     await h.waitForStatus(view.id, "failed");
     const t = h.store.requireTask(view.id);
@@ -90,12 +95,14 @@ describe("task lifecycle", () => {
     expect(files).not.toContain("coverage.out");
   });
 
-  test("a worker error fails the task", async () => {
-    h = await createHarness();
+  test("a worker error fails the task when no retries are configured", async () => {
+    h = await createHarness({ escalation: NO_RETRIES });
     h.fake.enqueue(scripts.fail("model overloaded"));
     const view = await h.engine.dispatch(brief);
     await h.waitForStatus(view.id, "failed");
-    expect(h.store.requireTask(view.id).statusReason).toBe("worker failed: model overloaded");
+    expect(h.store.requireTask(view.id).statusReason).toBe(
+      "worker failed: model overloaded; no retries left (tried deepseek)",
+    );
   });
 
   test("revise sends feedback to the same session and verifies again", async () => {
@@ -548,5 +555,86 @@ describe("cleanup", () => {
       worktreePath: null,
     });
     expect(await branchExists(h.repo.root, task.branch!)).toBe(false);
+  });
+});
+
+describe("retries and escalation", () => {
+  const needsDone = { contract: { commands: { test: requireFile("done.txt") } } };
+
+  test("a failed check goes back to the same worker with the output", async () => {
+    h = await createHarness(needsDone);
+    h.fake.enqueue(wrongFile);
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "awaiting_review");
+
+    const task = h.store.requireTask(view.id);
+    const session = h.fake.sessions.get(task.sessionId!)!;
+    expect(session.prompts).toHaveLength(2);
+    expect(session.prompts[1]).toContain("did not pass");
+    expect(session.prompts[1]).toContain("- test: exit code 1");
+    expect(h.store.listAttempts(view.id).map((a) => [a.model, a.outcome])).toEqual([
+      ["deepseek", "failed_verification"],
+      ["deepseek", "passed"],
+    ]);
+    const statuses = h.store
+      .events({ taskId: view.id })
+      .filter((e) => e.type === "task.status")
+      .map((e) => e.payload.to);
+    expect(statuses).toContain("retrying");
+  });
+
+  test("after its retries the task moves to the next model in a fresh session", async () => {
+    h = await createHarness({ ...needsDone, escalation: { maxRetriesPerModel: 1 } });
+    h.fake.enqueue(wrongFile, wrongFile);
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "awaiting_review");
+
+    const task = h.store.requireTask(view.id);
+    expect(task.model).toBe("glm");
+    expect(h.store.listAttempts(view.id).map((a) => [a.model, a.outcome])).toEqual([
+      ["deepseek", "failed_verification"],
+      ["deepseek", "failed_verification"],
+      ["glm", "passed"],
+    ]);
+    const glm = h.fake.sessions.get(task.sessionId!)!;
+    expect(glm.model?.id).toBe("glm-5.4");
+    expect(glm.prompts).toHaveLength(1);
+    expect(glm.prompts[0]).toContain("# Task: Add done file");
+    expect(glm.prompts[0]).toContain("## Earlier attempts");
+    expect(glm.prompts[0]).toContain("+not what was asked");
+    expect(h.fake.sessions.size).toBe(2);
+  });
+
+  test("the task fails once the ladder is used up", async () => {
+    h = await createHarness({ ...needsDone, escalation: { maxRetriesPerModel: 0 } });
+    h.fake.defaultScript = wrongFile;
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "failed");
+    expect(h.store.requireTask(view.id).statusReason).toContain(
+      "no retries left (tried deepseek, glm)",
+    );
+  });
+
+  test("a model chosen outside the ladder is retried but not replaced", async () => {
+    h = await createHarness({ ...needsDone, escalation: { maxRetriesPerModel: 1 } });
+    h.fake.defaultScript = wrongFile;
+    const view = await h.engine.dispatch({ ...brief, model: "deepseek-pro" });
+    await h.waitForStatus(view.id, "failed");
+    expect(h.store.listAttempts(view.id).map((a) => a.model)).toEqual([
+      "deepseek-pro",
+      "deepseek-pro",
+    ]);
+  });
+
+  test("a failed model call is retried", async () => {
+    h = await createHarness();
+    h.fake.enqueue(scripts.fail("model overloaded"));
+    const view = await h.engine.dispatch(brief);
+    await h.waitForStatus(view.id, "awaiting_review");
+    expect(h.store.listAttempts(view.id).map((a) => a.outcome)).toEqual(["failed", "passed"]);
+    const task = h.store.requireTask(view.id);
+    expect(h.fake.sessions.get(task.sessionId!)!.prompts[1]).toContain(
+      "The model call failed: model overloaded",
+    );
   });
 });

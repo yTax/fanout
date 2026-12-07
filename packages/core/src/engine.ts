@@ -29,7 +29,13 @@ import {
 } from "./merge.ts";
 import { parseModelRef, type WorkerBackend, type WorkerEvent } from "./opencode/types.ts";
 import { PriceBook } from "./pricing.ts";
-import { renderRevision, renderWorkerBrief } from "./prompts/index.ts";
+import {
+  type AttemptFailure,
+  renderEscalation,
+  renderRetry,
+  renderRevision,
+  renderWorkerBrief,
+} from "./prompts/index.ts";
 import { workerPermissions } from "./sandbox.ts";
 import { runShell } from "./shell.ts";
 import type { Store } from "./store.ts";
@@ -70,6 +76,7 @@ const SLOT_STATUSES: readonly TaskStatus[] = [
 const DEAD_DEPENDENCY: readonly TaskStatus[] = ["failed", "rejected", "cancelled"];
 const DIFF_PREVIEW_LINES = 400;
 const TEXT_EVENT_LIMIT = 4000;
+const ESCALATION_DIFF_LINES = 300;
 
 interface CurrentAttempt {
   attemptId: number;
@@ -593,7 +600,66 @@ export class TaskEngine {
       this.schedule();
       return;
     }
-    this.fail(id, `worker failed: ${e.error ?? "unknown error"}`);
+    const cur = this.current.get(id);
+    if (cur) this.store.finishAttempt(cur.attemptId, "failed");
+    this.current.delete(id);
+    await this.afterFailure(id, { kind: "worker", error: e.error ?? "unknown error" });
+  }
+
+  /**
+   * After a failed attempt: retry with the same model while it has retries left, then move to
+   * the next model on the escalation ladder, then give up.
+   */
+  private async afterFailure(id: string, failure: AttemptFailure): Promise<void> {
+    const task = this.requireTask(id);
+    const { maxRetriesPerModel, ladder } = this.config.escalation;
+    const attempts = this.store.listAttempts(id);
+    const failedOnModel = attempts.filter(
+      (a) =>
+        a.model === task.model && (a.outcome === "failed" || a.outcome === "failed_verification"),
+    ).length;
+    const summary =
+      failure.kind === "verification"
+        ? `verification ${failure.result.summary}`
+        : `worker failed: ${failure.error}`;
+
+    if (failedOnModel <= maxRetriesPerModel) {
+      this.store.transition(id, "retrying", {
+        reason: `${summary}; retry ${failedOnModel} of ${maxRetriesPerModel} on ${task.model}`,
+      });
+      try {
+        await this.launch(id, renderRetry(failure));
+      } catch (err) {
+        this.fail(id, `could not retry: ${(err as Error).message}`);
+      }
+      return;
+    }
+
+    // A model chosen outside the ladder was picked on purpose, so it is not replaced.
+    const position = ladder.indexOf(task.model);
+    const next = position >= 0 ? ladder[position + 1] : undefined;
+    if (next && task.worktreePath) {
+      const diff = await this.worktrees
+        .diff(task.worktreePath, task.baseBranch)
+        .then((d) => d.split("\n").slice(0, ESCALATION_DIFF_LINES).join("\n"))
+        .catch(() => "");
+      this.store.transition(id, "escalating", {
+        reason: `${summary}; moving from ${task.model} to ${next}`,
+        patch: { model: next, sessionId: null },
+      });
+      try {
+        await this.launch(
+          id,
+          renderEscalation(this.requireTask(id), task.worktreePath, failure, diff),
+        );
+      } catch (err) {
+        this.fail(id, `could not start ${next}: ${(err as Error).message}`);
+      }
+      return;
+    }
+
+    const tried = [...new Set(attempts.map((a) => a.model))].join(", ");
+    this.fail(id, `${summary}; no retries left (tried ${tried})`);
   }
 
   private async verifyAttempt(id: string): Promise<void> {
@@ -639,7 +705,7 @@ export class TaskEngine {
       this.store.transition(id, "awaiting_review", { reason: result.summary });
       this.schedule();
     } else {
-      this.fail(id, `verification ${result.summary}`);
+      await this.afterFailure(id, { kind: "verification", result });
     }
   }
 
