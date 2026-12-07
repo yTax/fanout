@@ -6,8 +6,8 @@ git worktree against a contract (commands that must pass, path and cost limits).
 the contract checks itself, retries or escalates to another model on failure, and returns a
 verified diff for review.
 
-Status: early development. Dispatch, verification, review and merge work. Retries,
-escalation, interactive questions and cost estimates for subscription models are not done yet.
+Status: early development. Dispatch, verification, retries, escalation, cost limits, review
+and merge work. Interactive questions (`ask_when_unsure`, `plan_first`) are not done yet.
 
 ## Requirements
 
@@ -49,12 +49,35 @@ on Windows), not into the project.
 | `task_result`    | Worker summary, check results, changed files and diff.                 |
 | `review_task`    | `approve` merges into the base branch; `revise` or `reject` otherwise. |
 | `cancel_task`    | Stop a task and remove its worktree. The branch is kept.               |
+| `usage_report`   | Worker costs for the session and the project, per model and per task.  |
 
 A task reaches `awaiting_review` only after fanout has run the contract's `typecheck`, `lint`
 and `test` commands in the worktree and they passed. Approving squash-merges the task branch
 into its base branch. If the base branch is checked out, fanout fast-forwards that checkout
 with `git merge --ff-only`, which refuses rather than overwrite uncommitted changes to the
 files the task touched; commit or stash them and approve again.
+
+## Retries, escalation and costs
+
+When the checks fail, or the model call itself fails, fanout sends the failure output back to
+the same worker session, up to `escalation.maxRetriesPerModel` times (default 2). After that
+it moves the task to the next model in `escalation.ladder`, in a new session in the same
+worktree, with the earlier failure and the changes so far. A task fails when the ladder is
+used up. A model chosen with `model` that is not on the ladder is retried but not replaced.
+
+fanout records the tokens and cost of every attempt. Subscription plans such as OpenCode Go
+report no cost, so fanout prices their tokens from OpenCode's model catalog, or from
+`inputPerMTok` and `outputPerMTok` on the model in `workers.models`, and marks the result as
+estimated. Limits:
+
+- `contract.maxCostUsd` and `contract.maxDurationMin`: a task that passes either is stopped
+  and fails.
+- `budget.sessionMaxUsd`: once the daemon's tasks have spent this much, new dispatches are
+  refused. The session is the daemon's lifetime.
+
+With `orchestratorPricing` set, `usage_report` and `fanout usage` also price the workers'
+tokens at the orchestrator's rates. That is a rough estimate of what the orchestrator would
+have spent on the same work, and it is labeled as one.
 
 ## Configuration
 
@@ -87,6 +110,7 @@ files, the network tools and `shell` patterns such as `git push` (see `sandbox` 
 
 ```
 fanout status [--active]   List the project's tasks
+fanout usage               Show worker costs for the session and the project
 fanout daemon start        Start the daemon in the background
 fanout daemon stop         Stop it
 fanout daemon status       Show whether it runs, and where
